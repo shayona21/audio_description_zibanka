@@ -24,12 +24,10 @@ from .tts_client import ElevenLabsClient
 
 RUN_RECORD = "run.json"
 JOB_ID = re.compile(r"[0-9a-f]{32}")
-# Finished and failed runs are deleted after this long (download or import into Quality Check
-# within it). Same retention as Quality Check's sessions.
-RUN_MAX_AGE_SECONDS = 24 * 60 * 60
+
+RUN_MAX_AGE_SECONDS = 3 * 60 * 60
 CLEANUP_INTERVAL_SECONDS = 60 * 60
-# Refuse to start a run the disk can't hold, rather than fail at the end after every ElevenLabs
-# request has been paid for. Never start below MIN_FREE_BYTES, whatever the estimate says.
+
 MIN_FREE_BYTES = 2 * 1024 ** 3
 GB = 1024 ** 3
 BYTES_PER_MS = 48            # 24 kHz, mono, 16-bit WAV

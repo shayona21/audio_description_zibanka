@@ -21,19 +21,20 @@ PROVIDERS = {
 
 # ElevenLabs languages offered in the UI, keyed by their display names.
 ELEVENLABS_LANGUAGE_CODES = {
-    "Arabic": "ar", "Bulgarian": "bg", "Chinese (Mandarin)": "zh",
+    "Arabic": "ar", "Bengali": "bn", "Bulgarian": "bg", "Chinese (Mandarin)": "zh",
     "Croatian": "hr", "Czech": "cs", "Danish": "da", "Dutch": "nl",
     "English": "en", "Filipino": "fil", "Finnish": "fi", "French": "fr",
     "German": "de", "Greek": "el", "Hindi": "hi", "Hungarian": "hu",
-    "Indonesian": "id", "Italian": "it", "Japanese": "ja", "Korean": "ko",
-    "Malay": "ms", "Norwegian": "no", "Polish": "pl", "Portuguese": "pt",
+    "Indonesian": "id", "Italian": "it", "Japanese": "ja", "Kannada": "kn",
+    "Korean": "ko", "Malay": "ms", "Malayalam": "ml", "Marathi": "mr",
+    "Norwegian": "no", "Polish": "pl", "Portuguese": "pt",
     "Romanian": "ro", "Russian": "ru", "Slovak": "sk", "Spanish": "es",
-    "Swedish": "sv", "Tamil": "ta", "Turkish": "tr", "Ukrainian": "uk",
-    "Vietnamese": "vi",
+    "Swedish": "sv", "Tamil": "ta", "Telugu": "te", "Turkish": "tr",
+    "Ukrainian": "uk", "Vietnamese": "vi",
 }
 GOOGLE_LANGUAGES = sorted([
     "Afrikaans", "Albanian", "Amharic", "Arabic", "Armenian", "Azerbaijani",
-    "Bangla", "Basque", "Belarusian", "Bulgarian", "Burmese", "Catalan",
+    "Bengali", "Basque", "Belarusian", "Bulgarian", "Burmese", "Catalan",
     "Cebuano", "Chinese (Mandarin)", "Croatian", "Czech", "Danish", "Dutch",
     "English", "Estonian", "Filipino", "Finnish", "French", "Galician",
     "Georgian", "German", "Greek", "Gujarati", "Haitian Creole", "Hebrew",

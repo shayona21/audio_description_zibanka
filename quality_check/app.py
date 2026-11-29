@@ -54,7 +54,7 @@ MAX_VIDEO_BYTES = 500 * MB
 MAX_RUN_ZIP_BYTES = 500 * MB
 VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4",
                ".webm": "video/webm", ".mov": "video/quicktime"}
-SESSION_MAX_AGE_SECONDS = 24 * 60 * 60
+SESSION_MAX_AGE_SECONDS = 3 * 60 * 60
 SESSION_ID = re.compile(r"[0-9a-f]{32}")
 RUN_ID = re.compile(r"(up-)?[0-9a-f]{32}")  # an AD version 2 job id, or "up-" + an uploaded ZIP's id
 ROWS_FILE = "rows.json"                     # an imported run's rows, taken from its report
