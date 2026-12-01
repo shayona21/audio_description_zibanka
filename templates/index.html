@@ -656,8 +656,8 @@
                 <p class="eyebrow">Audio workflow</p>
                 <h1 id="page-title">Create an audio description track.</h1>
                 <p class="subtitle">
-                    Add an Excel or CSV file to generate a full WAV track,
-                    ready for your production timeline.
+                    Add an Excel or CSV file to generate time-aligned WAV tracks
+                    (main and overlap), ready for your production timeline.
                 </p>
             </section>
 
@@ -694,7 +694,7 @@
                             autocomplete="off"
                             spellcheck="false"
                         >
-                        <span class="file-extension" id="output-extension" aria-hidden="true">.wav</span>
+                        <span class="file-extension" id="output-extension" aria-hidden="true">.zip</span>
                     </div>
                 </div>
 
@@ -775,7 +775,7 @@
                             </span>
                             <div>
                                 <h2>Your audio is ready</h2>
-                                <p id="output-file-name">audio_description.wav</p>
+                                <p id="output-file-name">audio_description.zip</p>
                             </div>
                         </div>
                         <a class="download-button" id="download-link" href="#">
@@ -783,7 +783,7 @@
                                 <path d="M12 3v12m0 0 4-4m-4 4-4-4"></path>
                                 <path d="M5 20h14"></path>
                             </svg>
-                            <span id="download-label">Download WAV</span>
+                            <span id="download-label">Download ZIP</span>
                         </a>
                     </div>
                 </section>
@@ -969,7 +969,7 @@
                         outputFileName.textContent = data.download_name;
                         setInputsDisabled(false);
                         updateSubmitState();
-                        submitLabel.textContent = "Generate another track";
+                        submitLabel.textContent = "Generate more tracks";
                     } else if (data.status === "error") {
                         clearInterval(pollInterval);
                         setInputsDisabled(false);

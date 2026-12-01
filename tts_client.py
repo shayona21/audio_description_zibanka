@@ -250,3 +250,16 @@ def pcm_to_wav(pcm_bytes, sample_rate=24000):
 
     buffer.seek(0)
     return buffer.read()
+
+
+def write_pcm_wav(pcm_bytes, path, sample_rate=24000):
+    """Write provider PCM (24 kHz, 16-bit, mono) straight to a WAV file on disk.
+
+    Avoids building a second in-memory copy of the clip (see pcm_to_wav).
+    """
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return str(path)

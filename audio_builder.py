@@ -1,68 +1,130 @@
 # audio_builder.py
-# Places each audio clip at its correct timecode position on a
-# silent master timeline and exports as a single .wav file
+# Writes the audio-description tracks to disk and packages them in one ZIP.
+#
+# Each track (main, overlap 1, overlap 2, ...) is a WAV file that starts at 00:00 and is
+# the same length as every other track, so they line up when placed in an editor.
+#
+# Memory: no track is ever built in memory. Lines on one track never overlap (see
+# audio_overlap.py), so a track is just silence, line, silence, line, ... written from
+# start to end in small blocks. Memory use stays the same whatever the episode length.
 
-from pydub import AudioSegment
-import io
+import shutil
+import wave
+import zipfile
+from pathlib import Path
+
+from audio_overlap import MAIN_TRACK, wav_format
 
 SAMPLE_RATE = 24000
+SAMPLE_WIDTH = 2        # 16-bit
+CHANNELS = 1            # mono
+BLOCK_BYTES = 64 * 1024 # audio is copied and silence written in blocks of this size
+_SILENCE = bytes(BLOCK_BYTES)
 
-def build_master_timeline(
-    ad_rows,
-    audio_clips,
-    starts_ms,
-    episode_duration_ms,
-    progress_callback=print
-):
-    """
-    Place each audio clip at its start time (from audio_overlap.fix_overlaps)
-    on a silent master timeline.
 
-    The master is episode_duration_ms long, or longer if the last clip ends
-    after that, so no speech is cut off.
-    """
+def track_filename(track, prefix=""):
+    """main.wav, overlap_1.wav, ... with an optional name prefix (e.g. the episode name)."""
+    name = "main" if track == MAIN_TRACK else f"overlap_{track}"
+    return f"{prefix}_{name}.wav" if prefix else f"{name}.wav"
 
-    clips = [AudioSegment.from_wav(io.BytesIO(audio_bytes)) for audio_bytes in audio_clips]
-    duration_ms = max([episode_duration_ms] + [start + len(clip) for start, clip in zip(starts_ms, clips)])
 
-    if duration_ms < 60000:
-        duration_label = f"{duration_ms / 1000:.2f} seconds"
-    else:
-        duration_label = f"{duration_ms / 1000 / 60:.1f} minutes"
-    progress_callback(f"Creating silent master timeline ({duration_label})...")
-    master = AudioSegment.silent(
-        duration=duration_ms,
-        frame_rate=SAMPLE_RATE
-    )
+def ms_to_frames(ms):
+    return round(ms * SAMPLE_RATE / 1000)
 
-    for row, clip, start_ms in zip(ad_rows, clips, starts_ms):
-        master = master.overlay(clip, position=start_ms)
-        progress_callback(
-            f"Placed row {row['row_number']} at {start_ms}ms "
-            f"(clip: {len(clip)}ms, ends at: {start_ms + len(clip)}ms): "
-            f"{row['text'][:30]}..."
+
+def clip_frames(clip):
+    """Number of audio frames in a clip (bytes or path), from its header; checks its format."""
+    frames, rate, block_align, _ = wav_format(clip)
+    if rate != SAMPLE_RATE or block_align != SAMPLE_WIDTH * CHANNELS:
+        raise ValueError(
+            f"Clip is {rate} Hz with {block_align} bytes per frame; "
+            f"expected {SAMPLE_RATE} Hz mono 16-bit"
         )
-
-    return master
-
-
-def audio_duration_ms(audio_bytes):
-    """Return the duration of a WAV clip in milliseconds."""
-    return len(AudioSegment.from_wav(io.BytesIO(audio_bytes)))
+    return frames
 
 
-def export_wav_bytes(audio):
-    """Export an AudioSegment as in-memory WAV bytes."""
-    buffer = io.BytesIO()
-    audio.export(buffer, format="wav")
-    return buffer.getvalue()
+def _write_silence(out, frames):
+    remaining = frames * SAMPLE_WIDTH * CHANNELS
+    while remaining > 0:
+        size = min(remaining, BLOCK_BYTES)
+        out.writeframesraw(_SILENCE[:size])
+        remaining -= size
 
 
-def export_wav(master, output_path, progress_callback=print):
+def _copy_clip(out, clip):
+    """Copy a clip's audio into the open track, one block at a time; returns its frames."""
+    frames, _, block_align, offset = wav_format(clip)
+    remaining = frames * block_align
+    if isinstance(clip, (bytes, bytearray, memoryview)):
+        data = memoryview(clip)
+        position = offset
+        while remaining > 0:
+            size = min(remaining, BLOCK_BYTES)
+            out.writeframesraw(data[position:position + size])
+            position += size
+            remaining -= size
+    else:
+        with open(clip, "rb") as source:
+            source.seek(offset)
+            while remaining > 0:
+                block = source.read(min(remaining, BLOCK_BYTES))
+                if not block:
+                    break
+                out.writeframesraw(block)
+                remaining -= len(block)
+    return frames
+
+
+def write_track(path, placements, total_frames):
+    """Write one track: each line at its start time, silence everywhere else.
+
+    ``placements`` are this track's lines (they never overlap each other). The track is
+    exactly ``total_frames`` long.
     """
-    Export the master timeline as a .wav file.
+    with wave.open(str(path), "wb") as out:
+        out.setnchannels(CHANNELS)
+        out.setsampwidth(SAMPLE_WIDTH)
+        out.setframerate(SAMPLE_RATE)
+        cursor = 0
+        for placement in sorted(placements, key=lambda p: p.start_ms):
+            # Rounding milliseconds to frames can put a line a frame before the end of
+            # the previous one; it then starts right after it (well under 1 ms later).
+            start = max(ms_to_frames(placement.start_ms), cursor)
+            _write_silence(out, start - cursor)
+            cursor = start + _copy_clip(out, placement.clip)
+        _write_silence(out, total_frames - cursor)
+
+
+def write_track_files(placements, duration_ms, job_dir, progress_callback=print,
+                      name_prefix="", zip_name="audio_description.zip"):
+    """Write every track, package them in a ZIP, delete the loose files; return the ZIP path.
+
+    Always writes the main track and overlap track 1 (silent if no line needed it), plus
+    overlap tracks 2, 3, ... when lines were placed on them. All tracks have the same
+    length: ``duration_ms``, or longer if a line ends after it, so no speech is cut off.
     """
-    progress_callback(f"Exporting to {output_path}...")
-    with master.export(output_path, format="wav"):
-        pass
-    progress_callback(f"Done! Saved to {output_path}")
+    job_dir = Path(job_dir)
+    tracks_dir = job_dir / "tracks"
+    tracks_dir.mkdir(parents=True, exist_ok=True)
+
+    track_count = max([1] + [p.track for p in placements]) + 1
+    end_frames = [ms_to_frames(p.start_ms) + clip_frames(p.clip) for p in placements]
+    total_frames = max([ms_to_frames(duration_ms)] + end_frames)
+    minutes = total_frames / SAMPLE_RATE / 60
+    progress_callback(f"Writing {track_count} tracks, {minutes:.1f} minutes each...")
+
+    zip_path = job_dir / zip_name
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        for track in range(track_count):
+            lines = [p for p in placements if p.track == track]
+            name = track_filename(track, name_prefix)
+            path = tracks_dir / name
+            write_track(path, lines, total_frames)
+            progress_callback(f"Wrote {name} ({len(lines)} lines).")
+            archive.write(path, arcname=name)   # read from disk in chunks, compressed
+            path.unlink()                       # keep at most one loose track on disk
+
+    shutil.rmtree(tracks_dir, ignore_errors=True)
+    shutil.rmtree(job_dir / "clips", ignore_errors=True)
+    progress_callback(f"Packaged {track_count} tracks in {zip_name}.")
+    return zip_path
