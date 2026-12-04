@@ -8,6 +8,8 @@ const submitLabel = byId('submit-label');
 const progressSection = byId('progress-section');
 const downloadSection = byId('download-section');
 const retry = byId('retry-btn');
+const stopButton = byId('stop-btn');
+const driveLink = byId('drive-link');
 let selectedFile = null;
 let busy = false;
 let activeJob = null;
@@ -50,11 +52,31 @@ function appendLog(message, className = '') {
     byId('log').scrollTop = byId('log').scrollHeight;
 }
 
+function showStop(visible) {
+    stopButton.hidden = !visible;
+    stopButton.disabled = false;
+    stopButton.textContent = 'Stop job';
+}
+
+stopButton.addEventListener('click', async () => {
+    if (!activeJob) return;
+    if (!confirm('Stop this job? Audio generated so far will be discarded.')) return;
+    stopButton.disabled = true;
+    stopButton.textContent = 'Stopping…';
+    try {
+        await readResponse(await fetch(`/stop/${activeJob}`, {method: 'POST'}));
+    } catch (error) {
+        appendLog(error.message, 'error');
+        showStop(true);
+    }
+});
+
 function resetProgress() {
     clearTimeout(pollTimer);
     lastLogCount = 0;
     progressSection.style.display = 'block';
     downloadSection.style.display = 'none';
+    driveLink.hidden = true;
     retry.hidden = true;
     byId('log').replaceChildren();
     setProgress(0);
@@ -62,6 +84,7 @@ function resetProgress() {
 
 function finishWithError(message) {
     clearTimeout(pollTimer);
+    showStop(false);
     byId('progress-title').textContent = 'Generation stopped';
     appendLog(message, 'error');
     rememberJob(null);
@@ -130,13 +153,19 @@ async function pollStatus() {
         const lines = data.progress || [];
         lines.slice(lastLogCount).forEach(line => {
             appendLog(line, line.startsWith('Complete') || line.startsWith('Success') ? 'done'
+                : line.startsWith('Stop') || line.startsWith('Google Drive upload failed') ? 'error'
                 : line.startsWith('WARNING') || line.includes('manual review') ? 'warning' : '');
         });
         lastLogCount = lines.length;
         setProgress(data.percent);
         byId('progress-title').textContent = data.phase || 'Generating audio';
         if (data.status === 'done') {
+            showStop(false);
             setProgress(100);
+            if (data.drive_link) {
+                driveLink.href = data.drive_link;
+                driveLink.hidden = false;
+            }
             byId('download-link').href = `/download/${activeJob}`;
             byId('output-file-name').textContent = data.download_name || 'AD_v2_output.zip';
             byId('review-summary').textContent = `${data.success_percent}% of rows within target ${data.success ? '✅' : '❌'} · ${data.tracks} tracks · ${data.rewritten_rows} rows rewritten · ${data.fitted_rows} rows sped up or slowed down · ${data.manual_review_rows} rows for manual review · ${data.skipped_rows} short rows not rewritten · ${data.overrun_rows} rows over TCR OUT`;
@@ -147,7 +176,16 @@ async function pollStatus() {
             submitLabel.textContent = 'Generate another workbook';
         } else if (data.status === 'error') {
             finishWithError(data.error || 'Audio generation failed.');
+        } else if (data.status === 'stopped') {
+            clearTimeout(pollTimer);
+            showStop(false);
+            byId('progress-title').textContent = 'Job stopped';
+            rememberJob(null);
+            activeJob = null;
+            setBusy(false);
+            submitLabel.textContent = 'Generate audio';
         } else {
+            if (stopButton.hidden && !data.stop_requested) showStop(true);
             pollTimer = setTimeout(pollStatus, 1500);
         }
     } catch (error) {

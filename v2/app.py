@@ -17,7 +17,8 @@ from openpyxl import Workbook
 from .excel_parser import SUPPORTED_FPS, TEMPLATE_HEADERS, parse_excel
 from .audio_speed import check_ffmpeg
 from .exporter import safe_component
-from .pipeline import run_pipeline
+from .drive_upload import upload_to_drive
+from .pipeline import RunStopped, run_pipeline
 from .rewrite import GeminiRewriter
 from .tts_client import ElevenLabsClient
 
@@ -25,7 +26,7 @@ from .tts_client import ElevenLabsClient
 RUN_RECORD = "run.json"
 JOB_ID = re.compile(r"[0-9a-f]{32}")
 
-RUN_MAX_AGE_SECONDS = 3 * 60 * 60
+RUN_MAX_AGE_SECONDS = 15 * 60 * 60     # runs started at night are downloaded the next morning
 CLEANUP_INTERVAL_SECONDS = 60 * 60
 
 MIN_FREE_BYTES = 2 * 1024 ** 3
@@ -188,7 +189,7 @@ def create_app(config=None):
         jobs[job_id] = {"status": "running", "progress": [], "error": None,
                         "rows": len(rows), "tracks": len({row.group for row in rows}),
                         "percent": 0, "phase": "Generating audio",
-                        "download_name": download_name}
+                        "download_name": download_name, "stop_requested": False, "drive_link": None}
         # Run details on disk, so the Dubbing Quality Check can list and import finished runs.
         record = {"download_name": download_name, "created": time.time(), "fps": fps,
                   "sheet": sheet_name, "rows": len(rows), "status": "running"}
@@ -199,13 +200,26 @@ def create_app(config=None):
                 summary = run_pipeline(upload_path, job_dir / "AD_v2_output.zip",
                                        fps=fps, sheet_name=sheet_name, synthesize=synthesize, rewrite=rewrite,
                                        progress=jobs[job_id]["progress"].append,
-                                       progress_state=lambda state: jobs[job_id].update(state))
+                                       progress_state=lambda state: jobs[job_id].update(state),
+                                       should_stop=lambda: jobs[job_id]["stop_requested"])
                 jobs[job_id].update({key: summary[key] for key in (
                                         "flagged_rows", "fitted_rows", "rewritten_rows", "manual_review_rows", "skipped_rows",
                                         "overrun_rows", "success_percent", "success")})
+                # Copy the ZIP to Google Drive (skipped if Drive is not configured; a failed upload
+                # is logged and the ZIP stays downloadable here).
+                jobs[job_id].update(phase="Uploading to Google Drive")
+                jobs[job_id]["drive_link"] = upload_to_drive(
+                    job_dir / "AD_v2_output.zip", tool="Dubbing Tool", file_name=download_name,
+                    log=jobs[job_id]["progress"].append)
                 jobs[job_id].update(status="done", percent=100, phase="Complete")
                 write_run_record(job_dir, dict(record, status="done", finished=time.time(),
                                                episodes=sorted({row.episode for row in rows})))
+            except RunStopped:
+                # Nothing from a stopped run is kept (the work folder and partial ZIP are already gone).
+                (job_dir / "input.xlsx").unlink(missing_ok=True)
+                jobs[job_id]["progress"].append("Stopped. Nothing was kept from this run.")
+                jobs[job_id].update(status="stopped", phase="Stopped")
+                write_run_record(job_dir, dict(record, status="stopped"))
             except Exception as exc:
                 jobs[job_id].update(error=str(exc), status="error")
                 write_run_record(job_dir, dict(record, status="error", error=str(exc)))
@@ -218,6 +232,17 @@ def create_app(config=None):
         if job_id not in jobs:
             return jsonify(error="Job not found"), 404
         return jsonify(jobs[job_id])
+
+    @app.post("/stop/<job_id>")
+    def stop(job_id):
+        if job_id not in jobs:
+            return jsonify(error="Job not found"), 404
+        if jobs[job_id]["status"] != "running":
+            return jsonify(error="This job is not running"), 409
+        if not jobs[job_id]["stop_requested"]:
+            jobs[job_id]["stop_requested"] = True
+            jobs[job_id]["progress"].append("Stop requested. Stopping after the current line...")
+        return jsonify(ok=True)
 
     @app.get("/download/<job_id>")
     def download(job_id):

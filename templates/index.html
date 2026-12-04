@@ -449,6 +449,35 @@
             outline-offset: 3px;
         }
 
+        .stop-button {
+            margin-top: 14px;
+            padding: 9px 16px;
+            border: 1px solid var(--error);
+            border-radius: 9px;
+            background: #fff;
+            color: var(--error);
+            cursor: pointer;
+            font-size: 13px;
+            font-weight: 650;
+        }
+
+        .stop-button:hover:not(:disabled) {
+            background: #fbeeed;
+        }
+
+        .stop-button:disabled {
+            opacity: 0.6;
+            cursor: wait;
+        }
+
+        .drive-link {
+            display: inline-block;
+            margin-top: 6px;
+            color: var(--brand);
+            font-size: 13px;
+            font-weight: 600;
+        }
+
         .section-divider {
             height: 1px;
             margin: 28px 0;
@@ -762,6 +791,7 @@
                         <div id="progress-bar"></div>
                     </div>
                     <div id="log" aria-label="Processing details"></div>
+                    <button class="stop-button" id="stop-btn" type="button" hidden>Stop job</button>
                 </section>
 
                 <section id="download-section" aria-live="polite">
@@ -776,6 +806,7 @@
                             <div>
                                 <h2>Your audio is ready</h2>
                                 <p id="output-file-name">audio_description.zip</p>
+                                <a class="drive-link" id="drive-link" href="#" target="_blank" rel="noopener" hidden>Open in Google Drive</a>
                             </div>
                         </div>
                         <a class="download-button" id="download-link" href="#">
@@ -828,6 +859,35 @@
         const progressBar = document.getElementById("progress-bar");
         const progressBarWrap = document.getElementById("progress-bar-wrap");
         const progressPercent = document.getElementById("progress-percent");
+        const stopBtn = document.getElementById("stop-btn");
+        const driveLink = document.getElementById("drive-link");
+        let activeJobId = null;
+
+        stopBtn.addEventListener("click", stopJob);
+
+        function stopJob() {
+            if (!activeJobId) return;
+            if (!confirm("Stop this job? Lines generated so far will be discarded.")) return;
+            stopBtn.disabled = true;
+            stopBtn.textContent = "Stopping…";
+            fetch("/stop/" + activeJobId, { method: "POST" })
+                .then(response => response.json().then(data => ({ ok: response.ok, data })))
+                .then(({ ok, data }) => {
+                    if (!ok) throw new Error(data.error || "Could not stop the job");
+                })
+                .catch(error => {
+                    appendLog("Error: " + error.message, "error");
+                    stopBtn.disabled = false;
+                    stopBtn.textContent = "Stop job";
+                });
+        }
+
+        function showStopButton(visible) {
+            stopBtn.hidden = !visible;
+            stopBtn.disabled = false;
+            stopBtn.textContent = "Stop job";
+            if (!visible) activeJobId = null;
+        }
 
         fileInput.addEventListener("change", () => {
             if (fileInput.files.length > 0) selectFile(fileInput.files[0]);
@@ -912,6 +972,7 @@
             lastLogCount = 0;
             progressSection.style.display = "block";
             downloadSection.style.display = "none";
+            driveLink.hidden = true;
             document.getElementById("log").innerHTML = "";
             setProgress(0);
             submitBtn.disabled = true;
@@ -933,6 +994,8 @@
                 .then(({ ok, data }) => {
                     if (!ok || data.error) throw new Error(data.error || "Upload failed");
                     outputFileName.textContent = data.download_name;
+                    activeJobId = data.job_id;
+                    showStopButton(true);
                     pollStatus(data.job_id);
                     pollInterval = setInterval(() => pollStatus(data.job_id), 2000);
                 })
@@ -950,7 +1013,7 @@
                     const progressLines = Array.isArray(data.progress) ? data.progress : [];
                     progressLines.slice(lastLogCount).forEach(line => {
                         const isDone = line.startsWith("Complete") || line.startsWith("OVERLAP FIXED");
-                        const isError = line.startsWith("Error");
+                        const isError = line.startsWith("Error") || line.startsWith("Stop");
                         const isWarning = line.startsWith("OVERLAP —");
                         const logClass = isDone ? "done" : isError ? "error" : isWarning ? "warning" : "";
                         appendLog(line, logClass);
@@ -963,18 +1026,24 @@
 
                     if (data.status === "done") {
                         clearInterval(pollInterval);
+                        showStopButton(false);
                         setProgress(100);
                         downloadSection.style.display = "block";
                         document.getElementById("download-link").href = "/download/" + jobId;
                         outputFileName.textContent = data.download_name;
+                        if (data.drive_link) {
+                            driveLink.href = data.drive_link;
+                            driveLink.hidden = false;
+                        }
                         setInputsDisabled(false);
                         updateSubmitState();
                         submitLabel.textContent = "Generate more tracks";
-                    } else if (data.status === "error") {
+                    } else if (data.status === "error" || data.status === "stopped") {
                         clearInterval(pollInterval);
+                        showStopButton(false);
                         setInputsDisabled(false);
                         updateSubmitState();
-                        submitLabel.textContent = "Try again";
+                        submitLabel.textContent = data.status === "stopped" ? "Generate audio" : "Try again";
                     }
                 })
                 .catch(error => finishWithError(error.message));
@@ -1006,6 +1075,7 @@
 
         function finishWithError(message) {
             if (pollInterval) clearInterval(pollInterval);
+            showStopButton(false);
             appendLog("Error: " + message, "error");
             setInputsDisabled(false);
             updateSubmitState();

@@ -54,7 +54,7 @@ MAX_VIDEO_BYTES = 500 * MB
 MAX_RUN_ZIP_BYTES = 500 * MB
 VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4",
                ".webm": "video/webm", ".mov": "video/quicktime"}
-SESSION_MAX_AGE_SECONDS = 3 * 60 * 60
+SESSION_MAX_AGE_SECONDS = 15 * 60 * 60   # matches the Dubbing Tool: work started at night is used next morning
 SESSION_ID = re.compile(r"[0-9a-f]{32}")
 RUN_ID = re.compile(r"(up-)?[0-9a-f]{32}")  # an AD version 2 job id, or "up-" + an uploaded ZIP's id
 ROWS_FILE = "rows.json"                     # an imported run's rows, taken from its report
@@ -90,7 +90,7 @@ def create_app(config=None):
     if config:
         app.config.update(config)
     runtime = Path(app.config["RUNTIME_DIR"])
-    uploads = runtime / "uploads"     # AD version 2 ZIPs uploaded for import, kept 24 hours
+    uploads = runtime / "uploads"     # AD version 2 ZIPs uploaded for import, kept 15 hours
     v2_runtime = Path(app.config["V2_RUNTIME_DIR"])
     jobs = {}                 # session id -> live dubbing state (in memory, polled by the page)
     lock = threading.Lock()   # guards session.json read-modify-write and `jobs`
@@ -403,7 +403,7 @@ def create_app(config=None):
 
     @app.post("/v2-runs")
     def upload_run():
-        """Upload an AD version 2 ZIP (a run made elsewhere); kept 24 hours, then removed."""
+        """Upload an AD version 2 ZIP (a run made elsewhere); kept 15 hours, then removed."""
         upload = request.files.get("dub")
         if upload is None or Path(upload.filename or "").suffix.lower() != ".zip":
             raise UploadError("Choose the ZIP that AD Tool V2 delivered (.zip).")

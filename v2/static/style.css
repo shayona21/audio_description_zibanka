@@ -643,5 +643,14 @@
             margin-top: 14px; padding: 9px 14px; border: 1px solid var(--line-strong);
             border-radius: 9px; background: var(--surface); color: var(--brand); cursor: pointer;
         }
+        .stop-button {
+            margin-top: 14px; padding: 9px 16px; border: 1px solid var(--error);
+            border-radius: 9px; background: var(--surface); color: var(--error); cursor: pointer;
+            font-weight: 650;
+        }
+        .stop-button:hover:not(:disabled) { background: #fbeeed; }
+        .stop-button:disabled { opacity: .6; cursor: wait; }
+        .stop-button:focus-visible { outline: 3px solid rgba(255, 144, 0, .32); outline-offset: 3px; }
+        .drive-link { display: inline-block; margin-top: 6px; color: var(--brand); font-weight: 600; }
         .secondary-button:focus-visible { outline: 3px solid rgba(255, 144, 0, .32); outline-offset: 3px; }
         #review-summary { max-width: 360px; overflow-wrap: anywhere; }

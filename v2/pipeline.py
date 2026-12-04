@@ -52,6 +52,10 @@ KEPT_DIR = "kept"                    # work folder, not in the ZIP: the take pas
 MANUAL_REVIEW_WARNING_PERCENT = 10   # more flagged rows than this points to a problem earlier in the pipeline
 
 
+class RunStopped(Exception):
+    """The user pressed Stop. Raised between rows, so the run ends within one ElevenLabs/Gemini call."""
+
+
 @dataclass
 class Line:
     """Everything known about one row as it goes through the passes."""
@@ -76,9 +80,14 @@ class Line:
 
 
 def run_pipeline(excel_path, output_path, *, fps=25, sheet_name=None, synthesize=None, rewrite=None,
-                 progress=print, progress_state=None, fit_lines=True):
+                 progress=print, progress_state=None, fit_lines=True, should_stop=None):
     """``fit_lines=False`` skips pass 1.5 and pass 2 (each clip keeps its pass 1 take); tests use it to
-    check the placement rules on their own."""
+    check the placement rules on their own. ``should_stop`` is checked before every paid request and
+    between build steps; when it returns True the run raises ``RunStopped`` and leaves no output."""
+    def check_stop():
+        if should_stop is not None and should_stop():
+            raise RunStopped()
+
     # All spreadsheet validation happens before constructing the API clients.
     rows = parse_excel(excel_path, fps=fps, sheet_name=sheet_name)
     output_path = Path(output_path)
@@ -122,6 +131,7 @@ def run_pipeline(excel_path, output_path, *, fps=25, sheet_name=None, synthesize
         update_state(0, "Pass 1: generating audio")
         lines = {}
         for index, row in enumerate(rows, start=1):
+            check_stop()
             progress(f"Pass 1 {index}/{len(rows)}: Excel row {row.row_number}, episode {row.episode}, {row.character}")
             take, trimmed = generate(row, row.text)
             line = Line(row, trimmed, measure(take, row.end_ms - row.start_ms), text=row.text)
@@ -138,6 +148,7 @@ def run_pipeline(excel_path, output_path, *, fps=25, sheet_name=None, synthesize
         progress(f"Pass 1.5: {len(to_rewrite)} of {len(rows)} rows need {MIN_SPEED}x-{MAX_SPEED}x or beyond; "
                  "rewriting them with Gemini")
         for index, line in enumerate(to_rewrite, start=1):
+            check_stop()
             update_state(60 + round(index / len(to_rewrite) * 25), "Pass 1.5: rewriting long and short lines")
             rewrite_line(line, rows, rewrite, generate, save, progress)
 
@@ -145,6 +156,7 @@ def run_pipeline(excel_path, output_path, *, fps=25, sheet_name=None, synthesize
         update_state(85, "Pass 2: fitting lines to their slots")
         clip_paths = {}
         for line in lines.values():
+            check_stop()
             row = line.row
             take = (workspace / KEPT_DIR / LINES_DIR / line_name(row)).read_bytes()
             try:
@@ -182,6 +194,7 @@ def run_pipeline(excel_path, output_path, *, fps=25, sheet_name=None, synthesize
                     groups[row.group].append((placed, paths[row.row_number]))
                     episode_ends[row.episode] = max(episode_ends[row.episode], row.end_ms, placed.end_ms)
                 for index, group in enumerate(sorted(groups), start=1):
+                    check_stop()
                     progress(f"Building {pass_dir}/{TRACKS_DIR}/{names[group]}")
                     track_path = workspace / pass_dir / TRACKS_DIR / names[group]
                     build_track(groups[group], episode_ends[group[0]], track_path)

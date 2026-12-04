@@ -124,6 +124,7 @@
                     </div>
                     <div id="log" aria-label="Processing details"></div>
                     <button class="secondary-button" id="retry-btn" type="button" hidden>Reconnect to job</button>
+                    <button class="stop-button" id="stop-btn" type="button" hidden>Stop job</button>
                 </section>
 
                 <section id="download-section" aria-live="polite">
@@ -139,6 +140,7 @@
                                 <h2>Your audio is ready</h2>
                                 <p id="output-file-name">AD_v2_output.zip</p>
                                 <p id="review-summary"></p>
+                                <a class="drive-link" id="drive-link" href="#" target="_blank" rel="noopener" hidden>Open in Google Drive</a>
                             </div>
                         </div>
                         <a class="download-button" id="download-link" href="#">

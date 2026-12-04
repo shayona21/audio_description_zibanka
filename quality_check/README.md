@@ -189,7 +189,7 @@ Click or drag anywhere on the lanes to scrub. Double-click a volume slider to re
 Each episode gets `quality_check/runtime/<session id>/` holding the script, clips, tracks, peaks and
 video. Uploaded AD Tool V2 ZIPs are kept in `quality_check/runtime/uploads/`. Reloading the page reopens the session where it was (dubbing or review). *New episode* and
 *Cancel* delete the session (and stop dubbing before its next ElevenLabs request); anything older
-than 24 hours (sessions and uploaded ZIPs) is removed automatically. Quality Check only reads
+than 15 hours (sessions and uploaded ZIPs) is removed automatically. Quality Check only reads
 `v2/runtime`; it never changes or removes AD Tool V2's runs.
 
 ## Tests

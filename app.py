@@ -24,6 +24,7 @@ from audio_builder import write_track_files
 from audio_overlap import fix_overlaps
 from audio_speed import adjust_audio_speed, check_speed_support
 import audio_speed
+from drive_upload import upload_to_drive
 
 load_dotenv()
 
@@ -42,7 +43,8 @@ jobs = {}
 
 # ── Guardrails: cleanup, disk space, concurrency ─────────────────────────────
 # Finished and failed jobs (and uploaded scripts) are deleted after this long.
-RUN_MAX_AGE_SECONDS = 3 * 60 * 60
+# 15 hours: jobs are often started at night and downloaded the next morning.
+RUN_MAX_AGE_SECONDS = 15 * 60 * 60
 CLEANUP_INTERVAL_SECONDS = 60 * 60
 # Refuse to start a job the disk can't hold, rather than fail at the end after every
 # TTS request has been paid for. Never start below MIN_FREE_BYTES.
@@ -53,6 +55,15 @@ SAFETY_MARGIN = 1.25
 # At most this many jobs generate and build at once; others wait their turn.
 MAX_CONCURRENT_JOBS = 2
 job_slots = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
+
+
+class JobStopped(Exception):
+    """The user pressed Stop; the job ends after the line it is on."""
+
+
+def check_stop(job_id):
+    if jobs[job_id].get("stop_requested"):
+        raise JobStopped()
 
 
 def estimate_job_bytes(duration_ms):
@@ -219,7 +230,9 @@ def upload():
         "voice": selected_voice,
         "language": selected_language,
         "speed": speed,
-        "error":    None
+        "error":    None,
+        "stop_requested": False,
+        "drive_link": None,
     }
 
     # Start processing in a background thread so the browser doesn't time out
@@ -245,6 +258,23 @@ def status(job_id):
         return jsonify({"error": "Job not found"}), 404
 
     return jsonify(jobs[job_id])
+
+
+@app.route("/stop/<job_id>", methods=["POST"])
+def stop(job_id):
+    """
+    Stop a running or queued job. The job checks this flag before every TTS
+    request and between build steps, so it ends within one line.
+    """
+
+    if job_id not in jobs:
+        return jsonify({"error": "Job not found"}), 404
+    if jobs[job_id]["status"] not in ("running", "queued"):
+        return jsonify({"error": "This job is not running"}), 409
+    if not jobs[job_id].get("stop_requested"):
+        jobs[job_id]["stop_requested"] = True
+        log(job_id, "Stop requested. Stopping after the current line...")
+    return jsonify({"ok": True})
 
 
 @app.route("/download/<job_id>")
@@ -307,10 +337,15 @@ def process_job(job_id, upload_path, voice=None, speed=1.0,
         duration_ms = max(row["end_ms"] for row in rows) + 5000
 
         # Wait for a free slot: at most MAX_CONCURRENT_JOBS jobs build at once.
+        check_stop(job_id)
         if not job_slots.acquire(blocking=False):
             jobs[job_id]["status"] = "queued"
             log(job_id, "Queued, waiting for a free slot (other jobs are running)...")
-            job_slots.acquire()
+            # Wake up every few seconds so a queued job can also be stopped.
+            while not job_slots.acquire(timeout=3):
+                check_stop(job_id)
+            slot_held = True
+            check_stop(job_id)
             jobs[job_id]["status"] = "running"
             log(job_id, "Slot free, starting.")
         slot_held = True
@@ -327,6 +362,7 @@ def process_job(job_id, upload_path, voice=None, speed=1.0,
         log(job_id, f"Converting rows to speech via {PROVIDERS[provider]} (voice: {voice})...")
         clip_paths = []
         for i, row in enumerate(rows):
+            check_stop(job_id)   # before every paid TTS request
             jobs[job_id]["current"] = i + 1
             log(job_id, f"Row {i + 1}/{len(rows)}: {row['text'][:50]}...")
 
@@ -337,10 +373,12 @@ def process_job(job_id, upload_path, voice=None, speed=1.0,
             del pcm_bytes   # release this clip's audio before requesting the next one
             clip_paths.append(adjust_audio_speed(clip_path, speed))
 
+        check_stop(job_id)
         # Step 3: Fix overlaps (speed up below 1.5x, else move the line, unchanged,
         # to an overlap track). Every line keeps its start timecode.
         placements = fix_overlaps(rows, clip_paths, progress_callback=report)
 
+        check_stop(job_id)
         # Step 4: Write each track to disk as a stream and package them in a ZIP.
         # Tracks keep a 5 s buffer after the last end timecode (duration_ms, above)
         # and are extended if needed so no speech is cut off.
@@ -349,10 +387,24 @@ def process_job(job_id, upload_path, voice=None, speed=1.0,
             name_prefix=jobs[job_id].get("output_stem", ""),
         )
 
+        # Step 5: Copy the ZIP to Google Drive (skipped if Drive is not configured).
+        # A failed upload is logged; the ZIP stays downloadable here either way.
+        drive_link = upload_to_drive(
+            output_path, tool="AD Tool",
+            file_name=jobs[job_id]["download_name"], log=report,
+        )
+        jobs[job_id]["drive_link"] = drive_link
+
         # Mark job as done
         jobs[job_id]["status"] = "done"
         jobs[job_id]["output"] = str(output_path)
         log(job_id, "Complete! Your audio description tracks are ready.")
+
+    except JobStopped:
+        # Same clean-up as a failed job: nothing from a stopped job is kept.
+        shutil.rmtree(job_dir, ignore_errors=True)
+        jobs[job_id]["status"] = "stopped"
+        log(job_id, "Stopped. Nothing was kept from this job.")
 
     except Exception as e:
         # A failed job keeps nothing on disk: its clips and partial tracks are removed.
