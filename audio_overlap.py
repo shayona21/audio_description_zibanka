@@ -28,7 +28,7 @@ from typing import NamedTuple
 
 from audio_speed import apply_tempo
 
-MAX_FIX_SPEED = 1.5   # a line is only sped up when the fix needs less than this
+MAX_FIX_SPEED = 1.3   
 MAIN_TRACK = 0        # track 0 = main; 1, 2, ... = overlap tracks
 _UNKNOWN_SIZE = 0xFFFFFFFF   # FFmpeg leaves this in the header when writing WAV to a pipe
 
