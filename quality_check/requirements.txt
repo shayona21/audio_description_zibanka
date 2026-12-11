@@ -2,3 +2,6 @@ Flask>=3.0,<4
 openpyxl>=3.1,<4
 pydub>=0.25,<0.26
 python-dotenv>=1.0,<2
+google-auth>=2.20,<3      # vocal stems from Google Drive (service account)
+requests>=2.31,<3         # google-auth's HTTP transport
+audioop-lts>=0.2; python_version >= "3.13"   # audioop left the standard library in 3.13

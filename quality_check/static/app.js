@@ -1,10 +1,10 @@
 import { MultitrackPlayer } from './player.js';
-import { LaneView } from './lanes.js';
+import { LaneView, MIN_SPAN, MAX_SPAN } from './lanes.js';
 import { ScriptPanel, renderDialogue } from './script.js';
 
 const $ = id => document.getElementById(id);
 const MB = 1024 * 1024;
-const LIMITS = { script: 20 * MB, video: 500 * MB, zip: 1024 * MB };
+const LIMITS = { script: 20 * MB, video: 500 * MB, zip: 1024 * MB, stem: 3 * 1024 * MB };
 const AUDIO_EXT = ['.wav', '.mp3', '.m4a', '.aac', '.flac', '.ogg'];
 const MAX_TRACKS = 8;
 const POLL_MS = 800;
@@ -16,6 +16,18 @@ const ALIGN_TOLERANCE_MS = 500;
 const CAST_COLOURS = ['#2563a8', '#d9480f', '#2b8a3e', '#9c36b5', '#c2255c',
                       '#0b7285', '#b35c00', '#5f3dc4', '#5c940d', '#495057'];
 const colourFor = i => CAST_COLOURS[i % CAST_COLOURS.length];
+
+// How the reviewer likes the review laid out, kept in this browser between visits.
+const VIEW_KEY = 'qc-view';
+const VIEW_DEFAULTS = { videoRatio: 0.4, span: MAX_SPAN, laneHeight: 96 };
+function loadView() {
+    try { return { ...VIEW_DEFAULTS, ...JSON.parse(localStorage.getItem(VIEW_KEY) || '{}') }; }
+    catch (_) { return { ...VIEW_DEFAULTS }; }
+}
+function saveView(changes) {
+    Object.assign(state.view, changes);
+    try { localStorage.setItem(VIEW_KEY, JSON.stringify(state.view)); } catch (_) { /* private mode: not kept */ }
+}
 
 // The frame rates a script's timecodes may use (AD version 2's list), from the page.
 const FRAME_RATES = document.getElementById('upload-form').dataset.frameRates.split(',').map(Number);
@@ -29,6 +41,12 @@ const state = {
     audio: { kind: null, from: null, file: null, name: '', meta: '', status: 'empty', error: '', tracks: [],
              runId: null, details: null, episode: null, loaded: 0, phase: '', xhr: null, check: 0 },
     recent: { open: false, status: 'idle', list: [] },    // recent output on this server
+    // The original episode's vocal stem (optional): a file to upload, or a file in Google Drive.
+    stem: { file: null, drive: null, status: 'empty', error: '' },
+    cuts: { points: [], deleted: [] },                    // the scissor tool's splits and deleted pieces
+    history: { undo: [], redo: [] },
+    scissor: false,
+    view: loadView(),                                     // video width, zoom, lane height: kept between visits
     video: { file: null, status: 'empty', durationMs: null, error: '', url: null },
     dub: null,            // { id, record, upload: {status, loaded, total, error}, poll }
     session: null,
@@ -76,6 +94,9 @@ function discardSession(id) {
 }
 
 /** POST a FormData with upload progress (fetch cannot report upload progress). */
+/** POST JSON; the parsed answer, or a readable error. */
+function postJson(url, payload) { return postLine(url, payload); }
+
 function send(url, formData, onProgress) {
     const xhr = new XMLHttpRequest();
     const promise = new Promise((resolve, reject) => {
@@ -441,6 +462,95 @@ function renderAudioSlot() {
 });
 $('recent-toggle').addEventListener('click', toggleRecent);
 
+/* ================================================================ the original vocal stem (optional) */
+
+function stemProblem(file) {
+    if (!AUDIO_EXT.includes(extOf(file.name))) return `Not an audio file. Use ${AUDIO_EXT.join(', ')}.`;
+    if (file.size === 0) return 'This file is empty.';
+    if (file.size > LIMITS.stem) return `${sizeText(file.size)}; the limit is ${LIMITS.stem / MB / 1024} GB.`;
+    return '';
+}
+
+/** The stem chosen on the upload page: { file } or { drive: { id, name, size } }. */
+function setStemChoice(choice) {
+    const problem = choice.file ? stemProblem(choice.file) : '';
+    Object.assign(state.stem, { file: choice.file || null, drive: choice.drive || null,
+                                status: problem ? 'error' : 'ok', error: problem });
+    render();
+}
+
+function stemChoice() {
+    const s = state.stem;
+    return s.status === 'ok' ? (s.file ? { file: s.file } : { drive: s.drive }) : null;
+}
+
+function renderStemCard() {
+    const s = state.stem;
+    $('stem-card').dataset.state = s.status;
+    if (s.status === 'empty') return;
+    $('stem-name').textContent = s.file ? s.file.name : s.drive.name;
+    $('stem-meta').textContent = s.status === 'error' ? s.error
+        : s.file ? sizeText(s.file.size) : `From Google Drive${s.drive.size ? `, ${sizeText(s.drive.size)}` : ''}`;
+}
+
+$('stem-choose').addEventListener('click', () => openStemPicker(setStemChoice));
+$('stem-clear').addEventListener('click', () => {
+    Object.assign(state.stem, { file: null, drive: null, status: 'empty', error: '' });
+    render();
+});
+
+/* The picker (upload page and review): upload a file, or pick one from the shared Drive folder. */
+const DRIVE_READY = document.body.dataset.drive === 'yes';
+let stemPick = null;
+
+async function openStemPicker(onPick) {
+    stemPick = onPick;
+    $('stem-drive').hidden = !DRIVE_READY;
+    $('stem-dialog').showModal();
+    if (!DRIVE_READY) return;
+    const list = $('stem-drive-list');
+    list.replaceChildren(el('li', { className: 'run-empty' }, 'Looking in Google Drive…'));
+    try {
+        const body = await (await fetch('/stems', { cache: 'no-store' })).json();
+        if (body.error || !body.files.length) {
+            list.replaceChildren(el('li', { className: 'run-empty' }, body.error || 'No audio files in the Drive folder yet.'));
+            return;
+        }
+        list.replaceChildren(...body.files.map(file => {
+            const when = file.modified ? new Date(file.modified).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+            const button = el('button', { type: 'button', className: 'run-item' },
+                el('b', { title: file.name }, file.name), el('span', {}, [file.size ? sizeText(file.size) : '', when].filter(Boolean).join(', ')));
+            button.addEventListener('click', () => pickStem({ drive: { id: file.id, name: file.name, size: file.size } }));
+            return el('li', {}, button);
+        }));
+    } catch (_) {
+        list.replaceChildren(el('li', { className: 'run-empty' }, "Couldn't read Google Drive. Upload the file instead."));
+    }
+}
+
+function pickStem(choice) {
+    $('stem-dialog').close();
+    const done = stemPick;
+    stemPick = null;
+    if (done) done(choice);
+}
+
+$('stem-input').addEventListener('change', () => {
+    const file = $('stem-input').files[0];
+    $('stem-input').value = '';
+    if (file) pickStem({ file });
+});
+$('stem-close').addEventListener('click', () => { stemPick = null; $('stem-dialog').close(); });
+['dragenter', 'dragover'].forEach(type => $('stem-drop').addEventListener(type, event => {
+    event.preventDefault();
+    $('stem-drop').classList.add('is-dragover');
+}));
+['dragleave', 'drop'].forEach(type => $('stem-drop').addEventListener(type, () => $('stem-drop').classList.remove('is-dragover')));
+$('stem-drop').addEventListener('drop', event => {
+    event.preventDefault();
+    if (event.dataTransfer.files.length) pickStem({ file: event.dataTransfer.files[0] });
+});
+
 /* ================================================================ video */
 
 function selectVideo(file) {
@@ -604,6 +714,7 @@ function renderScriptSlot() {
 
 function render() {
     const { script, video, audio } = state;
+    renderStemCard();
     renderAudioSlot();
     renderRecent();
     renderScriptSlot();
@@ -625,13 +736,15 @@ function render() {
     renderSlot('video', videoState, body);
 
     const scriptReady = included || script.status === 'empty' || script.status === 'ok';
-    $('load-btn').disabled = !(audio.status === 'ok' && video.status === 'ok' && scriptReady);
+    const stemReady = state.stem.status !== 'error';
+    $('load-btn').disabled = !(audio.status === 'ok' && video.status === 'ok' && scriptReady && stemReady);
     let label;
     if (audio.status === 'checking') label = audio.phase === 'uploading' ? 'Uploading the Dubbing zip…' : 'Reading the audio…';
     else if (audio.status === 'error') label = 'Choose audio that can be used';
     else if (!included && script.status === 'checking') label = 'Checking the script…';
     else if (!included && script.status === 'error') label = 'Fix or remove the script to continue';
     else if (video.status === 'error') label = 'Add a playable video to continue';
+    else if (!stemReady) label = 'Remove the vocal stem, or choose another, to continue';
     else if (audio.status === 'empty' && video.status === 'empty') label = 'Add the audio and the video to continue';
     else if (audio.status === 'empty') label = 'Add the audio to continue';
     else if (video.status === 'empty') label = 'Add the video to continue';
@@ -687,10 +800,10 @@ $('upload-form').addEventListener('submit', async event => {
         render();
         return;
     }
-    startDubView(record, state.video.file, adZip);
+    startDubView(record, state.video.file, adZip, stemChoice());
 });
 
-function startDubView(record, videoFile, adZip = null) {
+function startDubView(record, videoFile, adZip = null, stem = null) {
     stopPolling();
     state.dub = { id: record.session_id, record, upload: { status: 'idle', loaded: 0, total: 0, error: '' }, poll: 0, xhr: null,
                   audio: { status: 'idle', file: adZip, loaded: 0, error: '' }, audioXhr: null };
@@ -707,6 +820,9 @@ function startDubView(record, videoFile, adZip = null) {
     else if (videoFile) uploadVideo(videoFile);
     else state.dub.upload = { status: 'error', loaded: 0, total: 0,
         error: 'The page was reloaded before the video finished uploading. Choose the video again.' };
+    state.dub.stem = { status: stem ? 'running' : 'none', loaded: 0, total: stem && stem.file ? stem.file.size : 0, error: '', choice: stem };
+    $('job-stem').hidden = !stem;
+    if (stem) sendStem();
     if (uploaded && record.status === 'uploading') {
         if (adZip) uploadAudio();
         else Object.assign(state.dub.audio, { status: 'error', error:
@@ -766,6 +882,34 @@ function uploadVideo(file) {
     });
 }
 
+/** The vocal stem goes up alongside the video: a file uploads, a Drive file is fetched by the server. */
+async function sendStem() {
+    const dub = state.dub;
+    const stem = dub.stem;
+    try {
+        if (stem.choice.file) {
+            const form = new FormData();
+            form.append('stem', stem.choice.file);
+            const job = send(`/session/${dub.id}/stem`, form, (loaded, total) => {
+                Object.assign(stem, { loaded, total });
+                renderDub();
+            });
+            dub.stemXhr = job.xhr;
+            await job.promise;
+        } else {
+            await postJson(`/session/${dub.id}/stem`, { drive_id: stem.choice.drive.id });
+        }
+        if (state.dub !== dub) return;
+        stem.status = 'done';
+    } catch (error) {
+        if (state.dub !== dub || error.aborted) return;
+        // Optional: the review still opens, and the stem can be added again from there.
+        Object.assign(stem, { status: 'error', error: error.message });
+    }
+    renderDub();
+    maybeOpenReview();
+}
+
 function stopPolling() {
     if (state.dub) clearTimeout(state.dub.poll);
 }
@@ -787,7 +931,8 @@ async function poll() {
 
 function maybeOpenReview() {
     const dub = state.dub;
-    if (!dub || dub.record.status !== 'dubbed' || dub.upload.status !== 'done') return false;
+    if (!dub || dub.record.status !== 'dubbed' || dub.upload.status !== 'done' || dub.stem?.status === 'running') return false;
+    if (dub.stem?.status === 'error') toast(`The vocal stem wasn't added: ${dub.stem.error} Add it from the waveform tools.`);
     stopPolling();
     state.dub = null;
     // Re-read so the record includes both the audio and the video.
@@ -847,6 +992,20 @@ function renderDub() {
     }
     if (r.source !== 'audio') $('dub-actions').hidden = r.status !== 'error';
 
+    const st = dub.stem;
+    if (st && st.status !== 'none') {
+        const drive = !st.choice.file;
+        if (st.status === 'error') setJob('stem', 'error', 1, '', st.error);
+        else if (st.status === 'done') setJob('stem', 'ok', 1, '', drive
+            ? 'Fetching from Google Drive on the server. It appears as a lane in the review when ready.'
+            : 'Uploaded. It appears as a lane in the review once converted.');
+        else if (drive) setJob('stem', 'running', 0.1, '', `Asking for ${st.choice.drive.name} from Google Drive…`);
+        else {
+            const fraction = st.total ? st.loaded / st.total : 0;
+            setJob('stem', 'running', fraction, `${Math.round(fraction * 100)}%`, `${sizeText(st.loaded)} of ${sizeText(st.total)}`);
+        }
+    }
+
     const u = dub.upload;
     if (u.status === 'done') setJob('video', 'ok', 1, '', 'Uploaded.');
     else if (u.status === 'error') setJob('video', 'error', 0, '', u.error);
@@ -897,6 +1056,7 @@ function backToUpload(message) {
     stopPolling();
     if (state.dub && state.dub.xhr) state.dub.xhr.abort();
     if (state.dub && state.dub.audioXhr) state.dub.audioXhr.abort();
+    if (state.dub && state.dub.stemXhr) state.dub.stemXhr.abort();
     state.dub = null;
     try { sessionStorage.removeItem('qc-session'); } catch (_) { /* optional */ }
     showView('upload');
@@ -984,8 +1144,16 @@ async function openReview(session) {
     // AD tracks are for listening: no line editing, line speed or export.
     $('export-btn').hidden = uploaded;
     $('line-speed-box').hidden = uploaded;
+    $('download-audio').href = `/session/${session.session_id}/audio.wav`;
+    state.cuts = session.cuts || { points: [], deleted: [] };
+    state.history = { undo: [], redo: [] };
+    updateUndoButtons();
+    setScissor(false);
+    $('lane-height').value = String(state.view.laneHeight);
+    $('stem-add').hidden = Boolean(session.stem);
 
     showView('review');
+    applyStageSize();
 
     // Player and lanes
     const video = $('player');
@@ -1004,16 +1172,27 @@ async function openReview(session) {
     try {
         const peaks = await (await fetch(session.peaks_url, { cache: 'no-store' })).json();
         if (state.player !== player) return;
+        // Lane i is track i; the vocal stem's lane comes last, as does its track in the player.
+        const playerIndex = i => (i < audio.tracks.length ? i : player.tracks.findIndex(t => t.stem));
+        const withTrack = (i, fn) => { const k = playerIndex(i); if (k >= 0 && player.tracks[k]) fn(k); };
         state.lanes = new LaneView($('lanes'), {
             tracks: audio.tracks, lines: audio.lines, peaks, colours: colourFor,
-            duration: audio.duration_ms / 1000,
+            duration: audio.duration_ms / 1000, cuts: state.cuts,
+            stem: session.stem ? { ...session.stem, playable: false } : null,
+            span: state.view.span, laneHeight: state.view.laneHeight,
             handlers: {
                 seek: t => player.seek(t),
-                mute: i => player.setMuted(i, !player.tracks[i].muted),
-                solo: i => player.setSolo(i, !player.tracks[i].solo),
-                volume: (i, v) => player.setVolume(i, v),
+                mute: i => withTrack(i, k => player.setMuted(k, !player.tracks[k].muted)),
+                solo: i => withTrack(i, k => player.setSolo(k, !player.tracks[k].solo)),
+                volume: (i, v) => withTrack(i, k => player.setVolume(k, v)),
+                cuts: (next, label) => setCuts(next, { label }),
+                playRange: (a, b) => player.playRange(Math.max(0, a - 0.15), b + 0.15),
+                removeStem: () => removeStem(),
+                message: text => toast(text),
+                view: ({ span }) => { saveView({ span }); syncZoom(); },
             },
         });
+        syncZoom();
         state.panel = new ScriptPanel($('panel-script'), {
             lines: audio.lines, colours: colourFor, readOnly: uploaded,
             emptyText: 'No script was added, so there are no lines to show. The lanes below show the audio.',
@@ -1031,8 +1210,11 @@ async function openReview(session) {
         if (state.player !== player) return;
         $('loading-overlay').hidden = true;
         setTransportEnabled(true);
+        player.setDeleted(deletedRanges());
+        state.lanes.setBuffers(player.tracks.map(t => t.buffer));
         bindPlayer(player);
         updateMix();
+        if (session.stem) handleStem(session.stem);
     } catch (error) {
         $('loading-text').textContent = `${error.message} Reload the page to try again.`;
     }
@@ -1062,6 +1244,7 @@ function bindPlayer(player) {
     player.addEventListener('mix', updateMix);
     player.addEventListener('state', () => {
         const playing = player.playing;
+        if (playing) state.lanes.setFollow(true);     // Play brings the view back to the playhead
         $('play-btn').classList.toggle('is-playing', playing);
         $('play-btn').setAttribute('aria-label', playing ? 'Pause' : 'Play');
         $('play-btn').title = playing ? 'Pause (Space)' : 'Play (Space)';
@@ -1073,7 +1256,7 @@ function bindPlayer(player) {
         const t = player.currentTime;
         const tc = timecode(t, fps);
         if (tc !== lastTc) { $('tc-now').textContent = tc; lastTc = tc; }
-        state.lanes.setPlayhead(t);
+        state.lanes.setPlayhead(t, player.playing);
         renderSubs(state.panel.setTime(t * 1000, player.playing));
         const sync = $('sync-state');
         const off = Math.round(player.drift * 1000);
@@ -1145,8 +1328,16 @@ async function applyLineChange(body, row, verb) {
     await player.replaceTracks(body.changed_tracks.map(index => ({
         index, url: `${body.audio.tracks.find(t => t.index === index).url}?v=${stamp}` })));
     const peaks = await (await fetch(`${body.peaks_url}?v=${stamp}`, { cache: 'no-store' })).json();
-    state.session = body;
+    const stem = state.session.stem;
+    state.session = Object.assign(body, { stem });
     state.lanes.update({ lines: body.audio.lines, peaks, duration: player.duration });
+    state.lanes.setBuffers(player.tracks.map(t => t.buffer));
+    // Cuts on the changed audio were dropped by the server: start the undo history from here.
+    state.cuts = body.cuts;
+    state.history = { undo: [], redo: [] };
+    updateUndoButtons();
+    state.lanes.setCuts(state.cuts);
+    player.setDeleted(deletedRanges());
     state.panel.setLines(body.audio.lines);
     renderFacts(body);
     renderNotes(body);
@@ -1255,21 +1446,256 @@ async function applyLineSpeed() {
     }
 }
 
-/* ================================================================ layout: a 16:9 picture frame */
+/* ================================================================ layout: resizable video */
 
-// The video column is as wide as a 16:9 frame of the available height, so the picture is never
-// stretched wider than widescreen; the script panel takes the remaining width. Phone (9:16) and
-// other shapes play inside the frame, letterboxed or pillarboxed, never cropped.
+// The video is a fraction of the window's width (4/10 to start) and as tall as a 16:9 frame of
+// that width; the script panel takes the rest of the row. Drag the handle to change it.
 const workspace = document.querySelector('.workspace');
-const MIN_SCRIPT_WIDTH = 400;
-function fitStage() {
-    const height = workspace.clientHeight;
-    const width = workspace.clientWidth;
-    if (!height || !width) return;
-    const stage = Math.round(Math.max(320, Math.min(height * 16 / 9, width - 14 - MIN_SCRIPT_WIDTH)));
-    workspace.style.setProperty('--stage-cols', `${stage}px minmax(${MIN_SCRIPT_WIDTH}px, 1fr)`);
+const MIN_SIDE = 320;
+function applyStageSize() {
+    const total = workspace.clientWidth;
+    if (!total) return;
+    const ratio = Math.min(0.7, Math.max(0.2, state.view.videoRatio));
+    const width = Math.round(Math.max(240, Math.min(ratio * window.innerWidth, total - 14 - MIN_SIDE)));
+    const height = Math.round(Math.max(180, Math.min(width * 9 / 16, window.innerHeight * 0.62)));
+    workspace.style.setProperty('--video-w', `${width}px`);
+    workspace.style.setProperty('--stage-h', `${height}px`);
+    $('stage-resize').setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
 }
-new ResizeObserver(fitStage).observe(workspace);
+window.addEventListener('resize', applyStageSize);
+(() => {
+    const handle = $('stage-resize');
+    let dragging = false;
+    handle.addEventListener('pointerdown', event => {
+        if (event.button !== 0) return;
+        dragging = true;
+        handle.setPointerCapture(event.pointerId);
+        handle.classList.add('is-dragging');
+        document.body.classList.add('is-resizing');
+    });
+    handle.addEventListener('pointermove', event => {
+        if (!dragging) return;
+        const left = workspace.getBoundingClientRect().left;
+        state.view.videoRatio = Math.min(0.7, Math.max(0.2, (event.clientX - left) / window.innerWidth));
+        applyStageSize();
+    });
+    const end = () => {
+        if (!dragging) return;
+        dragging = false;
+        handle.classList.remove('is-dragging');
+        document.body.classList.remove('is-resizing');
+        saveView({ videoRatio: state.view.videoRatio });
+    };
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+    handle.addEventListener('dblclick', () => { saveView({ videoRatio: VIEW_DEFAULTS.videoRatio }); applyStageSize(); });
+    handle.addEventListener('keydown', event => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+        event.preventDefault();
+        event.stopPropagation();
+        saveView({ videoRatio: Math.min(0.7, Math.max(0.2, state.view.videoRatio + (event.key === 'ArrowLeft' ? -0.02 : 0.02))) });
+        applyStageSize();
+    });
+})();
+
+/* ================================================================ waveform tools: zoom, lane height, scissor, undo */
+
+// The zoom slider runs on a log scale: equal steps feel equal from 6 seconds to 5 minutes.
+const zoomToSlider = span => Math.round(1000 * Math.log(span / MIN_SPAN) / Math.log(MAX_SPAN / MIN_SPAN));
+const sliderToZoom = value => MIN_SPAN * Math.pow(MAX_SPAN / MIN_SPAN, value / 1000);
+function syncZoom() {
+    if (!state.lanes) return;
+    const span = state.lanes.view.span;
+    $('zoom').value = String(zoomToSlider(span));
+    $('zoom-value').textContent = span >= 60 ? `${+(span / 60).toFixed(1)} min` : `${Math.round(span)} s`;
+}
+$('zoom').addEventListener('input', () => state.lanes && state.lanes.zoomTo(sliderToZoom(Number($('zoom').value))));
+$('zoom-in').addEventListener('click', () => state.lanes && state.lanes.zoomBy(0.5));
+$('zoom-out').addEventListener('click', () => state.lanes && state.lanes.zoomBy(2));
+function zoomToLine() {
+    const line = selectedLine();
+    if (!state.lanes) return;
+    if (!line) { toast('Select a line in the script first.'); return; }
+    state.lanes.setFollow(false);
+    state.lanes.showRange(Math.min(line.start_ms, line.audio_start_ms), Math.max(line.end_ms, line.audio_end_ms));
+}
+$('zoom-line').addEventListener('click', zoomToLine);
+$('lane-height').addEventListener('change', () => {
+    const height = Number($('lane-height').value);
+    saveView({ laneHeight: height });
+    if (state.lanes) state.lanes.setLaneHeight(height);
+});
+
+function setScissor(on) {
+    state.scissor = on;
+    $('scissor-btn').setAttribute('aria-pressed', String(on));
+    if (state.lanes) state.lanes.setScissor(on);
+}
+$('scissor-btn').addEventListener('click', () => {
+    setScissor(!state.scissor);
+    if (state.scissor) toast('Scissor on: click a line\'s audio to split it. Right-click a piece to delete it.');
+});
+
+/** Deleted pieces per track (seconds), in the player's track order. */
+function deletedRanges() {
+    return state.session.audio.tracks.map(t => state.cuts.deleted.filter(d => d.track === t.index)
+        .map(d => [d.start_ms / 1000, d.end_ms / 1000]));
+}
+
+function setCuts(next, { record = true, label = '' } = {}) {
+    if (record) {
+        state.history.undo.push(state.cuts);
+        if (state.history.undo.length > 200) state.history.undo.shift();
+        state.history.redo = [];
+    }
+    state.cuts = next;
+    state.lanes.setCuts(next);
+    state.player.setDeleted(deletedRanges());
+    updateUndoButtons();
+    saveCutsSoon();
+    if (label === 'Delete piece') toast('Piece deleted. Ctrl+Z to undo.');
+}
+
+function undoCuts() {
+    const previous = state.history.undo.pop();
+    if (!previous) return;
+    state.history.redo.push(state.cuts);
+    setCuts(previous, { record: false });
+}
+
+function redoCuts() {
+    const next = state.history.redo.pop();
+    if (!next) return;
+    state.history.undo.push(state.cuts);
+    setCuts(next, { record: false });
+}
+
+function updateUndoButtons() {
+    $('undo-btn').disabled = !state.history.undo.length;
+    $('redo-btn').disabled = !state.history.redo.length;
+}
+$('undo-btn').addEventListener('click', undoCuts);
+$('redo-btn').addEventListener('click', redoCuts);
+
+// Cuts are saved with the session shortly after each change, and always before a download.
+let cutsTimer = 0;
+let cutsSaving = null;
+function saveCutsSoon() {
+    clearTimeout(cutsTimer);
+    cutsTimer = setTimeout(saveCuts, 400);
+}
+function saveCuts() {
+    clearTimeout(cutsTimer);
+    cutsTimer = 0;
+    const session = state.session;
+    if (!session) return Promise.resolve();
+    cutsSaving = postJson(`/session/${session.session_id}/cuts`, state.cuts)
+        .then(body => { if (state.session === session) session.cuts = body.cuts; })
+        .catch(error => toast(`Cuts not saved: ${error.message}`))
+        .finally(() => { cutsSaving = null; });
+    return cutsSaving;
+}
+async function flushCuts() {
+    if (cutsTimer) await saveCuts();
+    else if (cutsSaving) await cutsSaving;
+}
+
+$('download-audio').addEventListener('click', async event => {
+    event.preventDefault();
+    if (!state.session) return;
+    if (state.player) state.player.pause();
+    await flushCuts();
+    toast('Preparing the audio file. Your browser will save it in a moment.');
+    window.location.href = $('download-audio').href;
+});
+
+/* ================================================================ the vocal stem in the review */
+
+let stemPoll = 0;
+
+/** Show the stem's lane as the server describes it; load it once it is ready. */
+function handleStem(stem) {
+    clearTimeout(stemPoll);
+    state.session.stem = stem;
+    $('stem-add').hidden = Boolean(stem);
+    if (!stem) return;
+    if (stem.status === 'ready') { loadStem(stem); return; }
+    state.lanes.setStem({ ...stem, playable: false });
+    if (stem.status !== 'error') {
+        const session = state.session;
+        stemPoll = setTimeout(async () => {
+            try {
+                const record = await (await fetch(`/session/${session.session_id}`, { cache: 'no-store' })).json();
+                if (state.session === session) handleStem(record.stem);
+            } catch (_) { if (state.session === session) handleStem(stem); }
+        }, 1500);
+    }
+}
+
+async function loadStem(stem) {
+    const player = state.player;
+    const session = state.session;
+    state.lanes.setStem({ ...stem, status: 'loading', playable: false });
+    try {
+        const peaks = await (await fetch(stem.peaks_url, { cache: 'no-store' })).json();
+        const old = player.tracks.findIndex(t => t.stem);
+        if (old >= 0) player.removeTrack(old);
+        await player.addTrack({ url: stem.url, character: 'Original vocals', stem: true });
+        if (state.player !== player || state.session !== session) return;
+        state.lanes.setStem({ ...stem, peaks: peaks.peaks, playable: true });
+        state.lanes.setBuffers(player.tracks.map(t => t.buffer));
+        updateMix();
+    } catch (error) {
+        state.lanes.setStem({ ...stem, status: 'error', error: error.message, playable: false });
+    }
+}
+
+async function addStemInReview(choice) {
+    const session = state.session;
+    const name = choice.file ? choice.file.name : choice.drive.name;
+    const problem = choice.file ? stemProblem(choice.file) : '';
+    if (problem) { toast(`${name}: ${problem}`); return; }
+    $('stem-add').hidden = true;
+    state.lanes.setStem({ status: 'converting', name, playable: false,
+                          progress: choice.file ? { phase: 'uploading', done: 0, total: choice.file.size } : null });
+    try {
+        let record;
+        if (choice.file) {
+            const form = new FormData();
+            form.append('stem', choice.file);
+            record = await send(`/session/${session.session_id}/stem`, form, (done, total) => {
+                if (state.session === session) state.lanes.setStem({ status: 'converting', name, playable: false, progress: { phase: 'uploading', done, total } });
+            }).promise;
+        } else {
+            record = await postJson(`/session/${session.session_id}/stem`, { drive_id: choice.drive.id });
+        }
+        if (state.session === session) handleStem(record.stem);
+    } catch (error) {
+        if (state.session !== session) return;
+        state.lanes.setStem({ status: 'error', name, error: error.message, playable: false });
+    }
+}
+$('stem-add').addEventListener('click', () => state.lanes && openStemPicker(addStemInReview));
+
+async function removeStem() {
+    const session = state.session;
+    clearTimeout(stemPoll);
+    if (session.stem && session.stem.status !== 'error' && !(session.stem.status === 'ready')) {
+        toast('The vocal stem is still being prepared. Remove it when it is ready.');
+        return;
+    }
+    try {
+        if (session.stem) await fetch(`/session/${session.session_id}/stem`, { method: 'DELETE' });
+    } catch (_) { /* the lane goes either way */ }
+    if (state.session !== session) return;
+    const index = state.player.tracks.findIndex(t => t.stem);
+    if (index >= 0) state.player.removeTrack(index);
+    session.stem = null;
+    state.lanes.setStem(null);
+    state.lanes.setBuffers(state.player.tracks.map(t => t.buffer));
+    $('stem-add').hidden = false;
+    updateMix();
+}
 
 /* ================================================================ Block 6: export */
 
@@ -1299,7 +1725,10 @@ function openExport() {
 }
 $('export-btn').addEventListener('click', openExport);
 $('export-close').addEventListener('click', () => $('export-dialog').close());
-$('export-download').addEventListener('click', () => {
+$('export-download').addEventListener('click', async event => {
+    event.preventDefault();
+    await flushCuts();
+    window.location.href = $('export-download').href;
     setStep('export');
     toast('Preparing the ZIP. Your browser will save it in a moment.');
     setTimeout(() => $('export-dialog').close(), 300);
@@ -1332,6 +1761,11 @@ document.addEventListener('keydown', event => {
     if (!player || !player.ready || $('review-view').hidden || $('export-dialog').open) return;
     const target = event.target;
     if (target.matches('input[type="text"], textarea, select, [contenteditable="true"]')) return;
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && (event.key === 'z' || event.key === 'Z' || event.key === 'y')) {
+        event.preventDefault();
+        if (event.key === 'y' || event.shiftKey) redoCuts(); else undoCuts();
+        return;
+    }
     if (event.metaKey || event.ctrlKey || event.altKey) return;
     const onSlider = target.matches('input[type="range"]');
 
@@ -1364,6 +1798,18 @@ document.addEventListener('keydown', event => {
         event.preventDefault();
         showTab('script');
         state.panel.edit();
+    } else if ((event.key === '+' || event.key === '=') && state.lanes) {
+        event.preventDefault();
+        state.lanes.zoomBy(0.5);
+    } else if ((event.key === '-' || event.key === '_') && state.lanes) {
+        event.preventDefault();
+        state.lanes.zoomBy(2);
+    } else if (event.key === 'z' || event.key === 'Z') {
+        zoomToLine();
+    } else if (event.key === 'c' || event.key === 'C') {
+        setScissor(!state.scissor);
+    } else if (event.key === 'Escape' && state.scissor) {
+        setScissor(false);
     } else if (event.key === 'v' || event.key === 'V') {
         toggleVideoSound();
     } else if (event.key === 's' || event.key === 'S') {
@@ -1373,6 +1819,10 @@ document.addEventListener('keydown', event => {
 
 
 function closeReview() {
+    clearTimeout(stemPoll);
+    clearTimeout(cutsTimer);
+    cutsTimer = 0;
+    setScissor(false);
     if (state.player) state.player.destroy();
     if (state.lanes) state.lanes.destroy();
     state.player = null;
@@ -1397,10 +1847,15 @@ $('reset-btn').addEventListener('click', () => {
     clearSlot('audio');
     clearSlot('script');
     clearSlot('video');
+    Object.assign(state.stem, { file: null, drive: null, status: 'empty', error: '' });
+    $('stem-add').hidden = false;
     $('export-btn').hidden = false;
     $('line-speed-box').hidden = false;
     backToUpload();
 });
+
+// ?debug in the address exposes the page's state to the console (and to the browser tests).
+if (new URLSearchParams(location.search).has('debug')) window.__state = state;
 
 // Reloading the page reopens the current episode (review or dubbing) instead of starting over.
 (async () => {

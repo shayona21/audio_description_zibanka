@@ -18,6 +18,17 @@ const LEAD = 0.03;                 // seconds of scheduling headroom for each (r
 const FADE = 0.01;                 // fade time for starts, stops and resyncs
 const DRIFT_SMOOTHING = 0.15;      // EMA weight of each new drift sample
 const SETTLE = 0.4;                // ignore drift right after a (re)start while clocks settle
+const CUT_FADE = 0.005;            // fade into and out of a piece deleted with the scissor tool
+
+/** Merge touching ranges (seconds), sorted. */
+function mergeRanges(ranges) {
+    const out = [];
+    for (const [a, b] of [...ranges].sort((x, y) => x[0] - y[0])) {
+        if (out.length && a <= out[out.length - 1][1] + 2 * CUT_FADE) out[out.length - 1][1] = Math.max(out[out.length - 1][1], b);
+        else out.push([a, b]);
+    }
+    return out;
+}
 
 export class MultitrackPlayer extends EventTarget {
     constructor(video, { sampleRate, fps }) {
@@ -74,14 +85,60 @@ export class MultitrackPlayer extends EventTarget {
             for (const chunk of chunks) { bytes.set(chunk, pos); pos += chunk.length; }
             return this.ctx.decodeAudioData(bytes.buffer);
         }));
-        this.tracks = buffers.map((buffer, i) => {
-            const gain = this.ctx.createGain();
-            gain.connect(this.bus);
-            return { buffer, gain, volume: 1, muted: false, solo: false, character: trackList[i].character };
-        });
+        this.tracks = buffers.map((buffer, i) => this._track(buffer, trackList[i].character));
         this.ready = true;
         this._applyGains(true);
         if (!this.video.paused) this._start();
+    }
+
+    /** One track's chain: source -> cut (silences deleted pieces) -> gain (mute, solo, volume) -> bus. */
+    _track(buffer, character, extra = {}) {
+        const gain = this.ctx.createGain();
+        const cut = this.ctx.createGain();
+        cut.connect(gain).connect(this.bus);
+        return { buffer, gain, cut, deleted: [], volume: 1, muted: false, solo: false, character, ...extra };
+    }
+
+    /** Add a track while the review runs (the original vocal stem). Returns its index. */
+    async addTrack({ url, character, stem = false }, onProgress = () => {}) {
+        const response = await fetch(url, { cache: 'no-store' });
+        if (!response.ok) throw new Error(`Could not load ${character} (HTTP ${response.status}).`);
+        const total = Number(response.headers.get('Content-Length')) || 0;
+        const reader = response.body.getReader();
+        const chunks = [];
+        let loaded = 0;
+        for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            loaded += value.length;
+            if (total) onProgress(loaded / total);
+        }
+        const bytes = new Uint8Array(loaded);
+        let pos = 0;
+        for (const chunk of chunks) { bytes.set(chunk, pos); pos += chunk.length; }
+        const buffer = await this.ctx.decodeAudioData(bytes.buffer);
+        this.tracks.push(this._track(buffer, character, { stem }));
+        this._applyGains(true);
+        if (this.playing) this._start();
+        return this.tracks.length - 1;
+    }
+
+    removeTrack(index) {
+        const [track] = this.tracks.splice(index, 1);
+        if (!track) return;
+        if (this.playing) this._start();          // the old source stops with the rest
+        track.gain.disconnect();
+        this._emitMix();
+    }
+
+    /**
+     * The pieces of each track deleted with the scissor tool (seconds), heard as silence.
+     * `ranges[i]` belongs to track i; tracks not listed play whole.
+     */
+    setDeleted(ranges) {
+        this.tracks.forEach((track, i) => { track.deleted = mergeRanges(ranges[i] || []); });
+        if (this.playing) this._start();          // reschedule the silences from here
     }
 
     /** Swap in rebuilt tracks after a line is regenerated, without interrupting the review. */
@@ -205,7 +262,8 @@ export class MultitrackPlayer extends EventTarget {
             if (offset >= track.buffer.duration) return null;
             const source = ctx.createBufferSource();
             source.buffer = track.buffer;
-            source.connect(track.gain);
+            source.connect(track.cut);
+            this._scheduleCuts(track, when, offset);
             source.start(when, offset);
             return source;
         });
@@ -217,6 +275,26 @@ export class MultitrackPlayer extends EventTarget {
         g.setValueAtTime(0, when);
         g.linearRampToValueAtTime(1, when + FADE);
         this._emit('state');
+    }
+
+    /** Silence the track's deleted pieces from source position `offset`, which plays at ctx time `when`. */
+    _scheduleCuts(track, when, offset) {
+        const g = track.cut.gain;
+        const now = this.ctx.currentTime;
+        g.cancelScheduledValues(0);
+        const inside = track.deleted.some(([a, b]) => offset >= a && offset < b);
+        g.setValueAtTime(inside ? 0 : 1, now);
+        for (const [a, b] of track.deleted) {
+            if (b <= offset) continue;
+            const ta = when + (a - offset);
+            const tb = when + (b - offset);
+            if (a > offset) {
+                g.setValueAtTime(1, Math.max(now, ta - CUT_FADE));
+                g.linearRampToValueAtTime(0, Math.max(now, ta));
+            }
+            g.setValueAtTime(0, Math.max(now, tb));
+            g.linearRampToValueAtTime(1, Math.max(now, tb) + CUT_FADE);
+        }
     }
 
     _stopSources(quick = false) {

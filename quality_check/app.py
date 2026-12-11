@@ -20,6 +20,11 @@ server, or its ZIP uploaded: "Upload Dubbing zip"), or the AD tool's ZIP ("Uploa
   POST /session/<id>/lines/<row>/speed   set one line's speed (0.80x to 1.20x) from its take
   GET  /session/<id>/export       download the reviewed episode (AD version 2 layout + edited Excel)
   GET  /session/<id>/video | tracks/<n>.wav | peaks.json    media for the review screen
+  POST /session/<id>/cuts         the scissor tool's splits and deleted pieces (the page sends them all)
+  GET  /session/<id>/audio.wav    every track mixed into one WAV, deleted pieces silenced
+  GET  /stems                     vocal stems in the shared Google Drive folder (if set up)
+  POST /session/<id>/stem         the original vocal stem, uploaded (or {"drive_id"} from Drive)
+  GET  /session/<id>/stem.wav | stem_peaks.json; DELETE /session/<id>/stem
   DELETE /session/<id>            stop dubbing and remove the session
 """
 
@@ -46,12 +51,14 @@ from v2.exporter import episode_tag
 from v2.models import DialogueRow
 from v2.tts_client import ElevenLabsClient
 
+from . import cuts as cutting
 from .dubbing import (DubCancelled, DubError, assemble, clip_lengths, dub_episode, import_clips, regenerate_line,
                       set_line_speed)
 from .episode import summarize_episode
 from .exporting import build_export
 from .importing import RunError, V2Run
-from .uploaded_audio import (SCRIPT_TYPES, WRONG_ZIP_FOR_DUB, AudioError, ad_zip_tracks, audio_summary,
+from .stem import FILE_ID, DriveError, convert_stem, drive_from_env, is_audio
+from .uploaded_audio import (AUDIO_TYPES, SCRIPT_TYPES, WRONG_ZIP_FOR_DUB, AudioError, ad_zip_tracks, audio_summary,
                              build_review, common_title, convert_track, extract_member, read_script,
                              script_summary, zip_kind)
 
@@ -59,6 +66,7 @@ MB = 1024 * 1024
 MAX_SCRIPT_BYTES = 20 * MB
 MAX_VIDEO_BYTES = 500 * MB
 MAX_ZIP_BYTES = 1024 * MB       # an AD or Dubbing Tool ZIP; a 106-minute AD episode's ZIP is about 300 MB
+MAX_STEM_BYTES = 3 * 1024 * MB  # a vocal stem: 106 minutes of 44.1 kHz stereo 32-bit float WAV is about 2.2 GB
 FREE_SPACE_MARGIN = 2 * 1024 * MB  # left free on the server after an AD ZIP is unpacked and converted
 VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4",
                ".webm": "video/webm", ".mov": "video/quicktime"}
@@ -92,7 +100,7 @@ def create_app(config=None):
             if value and not os.environ.get(key):
                 os.environ[key] = value
     app = Flask(__name__)
-    app.config.update(MAX_CONTENT_LENGTH=max(MAX_VIDEO_BYTES, MAX_ZIP_BYTES) + 5 * MB,
+    app.config.update(MAX_CONTENT_LENGTH=max(MAX_VIDEO_BYTES, MAX_ZIP_BYTES, MAX_STEM_BYTES) + 5 * MB,
                       RUNTIME_DIR=HERE / "runtime",
                       # AD version 2's job folders; set AD_V2_RUNTIME_DIR if V2 runs from another checkout.
                       V2_RUNTIME_DIR=Path(os.environ.get("AD_V2_RUNTIME_DIR") or HERE.parent / "v2" / "runtime"),
@@ -101,9 +109,12 @@ def create_app(config=None):
                       AD_OUTPUT_DIR=Path(os.environ.get("AD_TOOL_OUTPUT_DIR") or next(
                           (path for path in (HERE.parent / "output", HERE.parent.parent / "text_to_audio" / "output")
                            if path.is_dir()), HERE.parent / "output")),
-                      SYNTHESIZE=None)
+                      SYNTHESIZE=None,
+                      # Google Drive for vocal stems: from .env (see stem.py); tests pass their own.
+                      DRIVE_CLIENT="env")
     if config:
         app.config.update(config)
+    drive = drive_from_env(os.environ) if app.config["DRIVE_CLIENT"] == "env" else app.config["DRIVE_CLIENT"]
     runtime = Path(app.config["RUNTIME_DIR"])
     uploads = runtime / "uploads"     # Dubbing Tool ZIPs uploaded for import, kept 15 hours
     v2_runtime = Path(app.config["V2_RUNTIME_DIR"])
@@ -150,6 +161,20 @@ def create_app(config=None):
         if job:
             out["progress"] = {k: job[k] for k in ("phase", "done", "total", "current")}
         out["video_url"] = f"/session/{sid}/video" if record.get("video") else None
+        out["cuts"] = record.get("cuts") or cutting.empty()
+        stem = record.get("stem")
+        if stem:
+            stem = dict(stem)
+            stem_job = jobs.get(f"{sid}:stem")
+            if stem["status"] in ("fetching", "converting") and stem_job is None:
+                stem.update(status="error", error="Preparing the vocal stem stopped because the server restarted. "
+                                                  "Add it again.")
+            if stem_job:
+                stem["progress"] = {k: stem_job[k] for k in ("phase", "done", "total")}
+            if stem["status"] == "ready":
+                stem.update(url=f"/session/{sid}/stem.wav?v={stem.get('version', 0)}",
+                            peaks_url=f"/session/{sid}/stem_peaks.json?v={stem.get('version', 0)}")
+        out["stem"] = stem
         out["ready"] = record["status"] == "dubbed" and bool(record.get("video"))
         if record.get("audio"):
             edits = record.get("edits") or {}
@@ -331,6 +356,13 @@ def create_app(config=None):
         finally:
             session_lock.release()
 
+    def cuts_after_change(record, audio, changed, row_number, moved):
+        """Cuts kept after a line changed: none where the line's (or a moved line's) audio was or is now."""
+        rows = {row_number} | {m["row"] for m in moved if "row" in m}
+        spans = [(line["audio_start_ms"], line["audio_end_ms"])
+                 for lines in (record["audio"]["lines"], audio["lines"]) for line in lines if line["row"] in rows]
+        return cutting.prune(record.get("cuts"), set(changed), spans)
+
     def episode_rows(record):
         """Script rows with the text edits applied (the Excel itself is never changed). An imported
         run's rows were taken from its report and saved with the session."""
@@ -446,7 +478,8 @@ def create_app(config=None):
         return render_template("index.html", frame_rates=SUPPORTED_FPS, min_speed=MIN_FIT_SPEED,
                                max_speed=MAX_FIT_SPEED, has_ffmpeg=shutil.which("ffmpeg") is not None,
                                max_video_mb=MAX_VIDEO_BYTES // MB, max_script_mb=MAX_SCRIPT_BYTES // MB,
-                               max_zip_mb=MAX_ZIP_BYTES // MB)
+                               max_zip_mb=MAX_ZIP_BYTES // MB, max_stem_mb=MAX_STEM_BYTES // MB,
+                               audio_types=AUDIO_TYPES, drive_ready=drive is not None)
 
     @app.post("/check-script")
     def check_script():
@@ -785,7 +818,8 @@ def create_app(config=None):
             speeds = dict(record.get("line_speeds") or {})
             speeds.pop(str(row_number), None)  # a new take plays at its own fit speed
             takes = dict(record.get("takes") or {}, **{str(row_number): take})
-            record = update_record(session_id, audio=audio, edits=edits, line_speeds=speeds, takes=takes)
+            record = update_record(session_id, audio=audio, edits=edits, line_speeds=speeds, takes=takes,
+                                   cuts=cuts_after_change(record, audio, changed, row_number, moved))
         return jsonify(dict(public(record), changed_tracks=changed, moved=moved, row=row_number))
 
     @app.post("/session/<session_id>/lines/<int:row_number>/speed")
@@ -814,7 +848,8 @@ def create_app(config=None):
                 speeds.pop(key, None)
             else:
                 speeds[key] = speed
-            record = update_record(session_id, audio=audio, line_speeds=speeds)
+            record = update_record(session_id, audio=audio, line_speeds=speeds,
+                                   cuts=cuts_after_change(record, audio, changed, row_number, moved))
         return jsonify(dict(public(record), changed_tracks=changed, moved=moved, row=row_number))
 
     @app.get("/session/<session_id>/export")
@@ -875,6 +910,176 @@ def create_app(config=None):
         response = send_file(path, mimetype="audio/wav", conditional=True, max_age=0)
         response.headers["Cache-Control"] = "no-cache"  # tracks are rebuilt after line edits
         return response
+
+    # ------------------------------------------------------------------ scissor cuts and the one-file download
+    @app.post("/session/<session_id>/cuts")
+    def save_cuts(session_id):
+        record = load_record(session_id)
+        if not record.get("audio"):
+            raise UploadError("The audio is not ready yet.", 409)
+        try:
+            clean = cutting.normalize(request.get_json(silent=True), len(record["audio"]["tracks"]),
+                                      record["audio"]["duration_ms"])
+        except cutting.CutError as exc:
+            raise UploadError(str(exc)) from None
+        update_record(session_id, cuts=clean)
+        return jsonify(cuts=clean)
+
+    @app.get("/session/<session_id>/audio.wav")
+    def download_audio(session_id):
+        """Every track (not the vocal stem) mixed into one WAV, with the deleted pieces silenced."""
+        folder = session_dir(session_id)
+        with lock:
+            session_lock = line_locks.setdefault(session_id, threading.Lock())
+        if not session_lock.acquire(blocking=False):   # a track may be half rebuilt
+            raise UploadError("A line is being updated. Download again when it has finished.", 409)
+        try:
+            record = load_record(session_id)
+            if not record.get("audio"):
+                raise UploadError("The audio is not ready yet.", 409)
+            tracks = {t["index"]: folder / "tracks" / f"{t['index']}.wav" for t in record["audio"]["tracks"]}
+            ranges = {i: cutting.deleted_ranges(record.get("cuts"), i) for i in tracks}
+            temp = folder / "download.partial.wav"
+            cutting.mix(tracks, temp, ranges)
+            temp.replace(folder / "download.wav")
+        finally:
+            session_lock.release()
+        title = record.get("title") or f"Episode {record['summary']['episode']}"
+        name = re.sub(r"[^\w.-]+", "_", title).strip("_") or "audio"
+        return send_file(folder / "download.wav", mimetype="audio/wav", as_attachment=True,
+                         download_name=f"{name}_qc.wav", max_age=0)
+
+    # ------------------------------------------------------------------ the original vocal stem
+    def start_stem(session_id, source=None, drive_id=None):
+        """Convert an uploaded stem, or fetch one from Drive first, in the background."""
+        key = f"{session_id}:stem"
+        job = {"phase": "fetching" if drive_id else "converting", "done": 0, "total": 0}
+        jobs[key] = job
+        folder = runtime / session_id
+
+        def finish(**changes):
+            try:
+                with lock:
+                    record = load_record(session_id)
+                    record["stem"] = dict(record.get("stem") or {}, **changes)
+                    save_record(record)
+            except Exception:   # the session was deleted meanwhile
+                pass
+
+        def run():
+            nonlocal source
+            try:
+                if drive_id:
+                    source = folder / "stem-download"
+                    drive.download(drive_id, source, progress=lambda done, total: job.update(done=done, total=total))
+                    job.update(phase="converting")
+                name = (load_record(session_id).get("stem") or {}).get("name", "vocal stem")
+                duration = convert_stem(source, folder, name)
+                finish(status="ready", duration_ms=duration, error=None, version=int(time.time()))
+            except Exception as exc:  # unreadable audio, Drive refused, disk full: say so on the lane
+                message = str(exc) if isinstance(exc, (AudioError, DriveError)) else f"Preparing the stem failed: {exc}"
+                finish(status="error", error=message)
+            finally:
+                if source is not None:
+                    Path(source).unlink(missing_ok=True)
+                jobs.pop(key, None)
+
+        threading.Thread(target=run, name=f"stem-{session_id[:8]}", daemon=True).start()
+
+    def begin_stem(session_id, name, size, source):
+        """Mark a new stem as being prepared; refuses while another one still is."""
+        with lock:
+            record = load_record(session_id)
+            if f"{session_id}:stem" in jobs:
+                raise UploadError("A vocal stem is still being prepared for this episode.", 409)
+            for old in ("stem.wav", "stem_peaks.json"):
+                (runtime / session_id / old).unlink(missing_ok=True)
+            record["stem"] = {"name": name, "size": human_size(size) if size else "", "source": source,
+                              "status": "fetching" if source == "drive" else "converting", "error": None}
+            save_record(record)
+            return record
+
+    @app.get("/stems")
+    def list_stems():
+        """Vocal stems in the shared Drive folder, newest first, or why there are none."""
+        if drive is None:
+            return jsonify(configured=False, files=[])
+        try:
+            return jsonify(configured=True, files=drive.list_audio())
+        except DriveError as exc:
+            return jsonify(configured=True, files=[], error=str(exc))
+
+    @app.post("/session/<session_id>/stem")
+    def attach_stem(session_id):
+        folder = session_dir(session_id)
+        body = request.get_json(silent=True) if request.is_json else None
+        if body is not None:                      # from Google Drive
+            file_id = str(body.get("drive_id") or "")
+            if drive is None:
+                raise UploadError("Google Drive is not set up on this server.", 503)
+            if not FILE_ID.fullmatch(file_id):
+                raise UploadError("Choose a stem from the Drive list.")
+            try:
+                info = drive.describe(file_id)
+            except DriveError as exc:
+                raise UploadError(str(exc), 502) from None
+            if not is_audio(info.get("name", ""), info.get("mimeType")):
+                raise UploadError(f"{info.get('name')} is not an audio file.")
+            size = int(info.get("size") or 0)
+            if size > MAX_STEM_BYTES:
+                raise UploadError(f"{info['name']} is larger than {MAX_STEM_BYTES // MB} MB.")
+            if shutil.disk_usage(folder).free < 3 * size + FREE_SPACE_MARGIN:
+                raise UploadError("Not enough free space on the server for this stem.", 507)
+            record = begin_stem(session_id, info["name"], size, "drive")
+            start_stem(session_id, drive_id=file_id)
+            return jsonify(public(record)), 201
+
+        upload = request.files.get("stem")
+        if upload is None or not upload.filename:
+            raise UploadError("Choose the vocal stem's audio file.")
+        name = Path(upload.filename).name
+        if not is_audio(name):
+            raise UploadError(f"{name} is not an audio file. Use WAV, FLAC, MP3, M4A, AAC or OGG.")
+        if shutil.disk_usage(folder).free < 3 * (request.content_length or 0) + FREE_SPACE_MARGIN:
+            raise UploadError("Not enough free space on the server for this stem.", 507)
+        if f"{session_id}:stem" in jobs:
+            raise UploadError("A vocal stem is still being prepared for this episode.", 409)
+        temp = folder / f"stem-upload{Path(name).suffix.lower()}"
+        try:
+            size = save_limited(upload, temp, MAX_STEM_BYTES, "vocal stem")
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+        record = begin_stem(session_id, name, size, "upload")
+        start_stem(session_id, source=temp)
+        return jsonify(public(record)), 201
+
+    @app.delete("/session/<session_id>/stem")
+    def remove_stem(session_id):
+        folder = session_dir(session_id)
+        if f"{session_id}:stem" in jobs:
+            raise UploadError("The vocal stem is still being prepared. Remove it when it is ready.", 409)
+        with lock:
+            record = load_record(session_id)
+            record["stem"] = None
+            save_record(record)
+        for old in ("stem.wav", "stem_peaks.json"):
+            (folder / old).unlink(missing_ok=True)
+        return jsonify(public(record))
+
+    @app.get("/session/<session_id>/stem.wav")
+    def stem_audio(session_id):
+        path = session_dir(session_id) / "stem.wav"
+        if not path.is_file():
+            abort(404)
+        return send_file(path, mimetype="audio/wav", conditional=True, max_age=0)
+
+    @app.get("/session/<session_id>/stem_peaks.json")
+    def stem_peaks(session_id):
+        path = session_dir(session_id) / "stem_peaks.json"
+        if not path.is_file():
+            abort(404)
+        return send_file(path, mimetype="application/json", max_age=0)
 
     @app.get("/session/<session_id>/peaks.json")
     def session_peaks(session_id):

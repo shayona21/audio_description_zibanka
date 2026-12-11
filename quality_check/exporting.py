@@ -16,7 +16,6 @@ an AD version 2 output.
 """
 
 from pathlib import Path
-import shutil
 import tempfile
 
 from openpyxl import load_workbook
@@ -29,6 +28,7 @@ from v2.exporter import (episode_tag, export_archive, format_tcr, safe_component
                          write_csv, write_report, write_timeline)
 from v2.timing import place_dialogue
 
+from .cuts import deleted_ranges, write_track
 from .dubbing import clip_path, take_path
 
 CHANGED_FILL = PatternFill("solid", fgColor="FFF2CC")  # Excel's pale yellow "changed" convention
@@ -88,7 +88,9 @@ def build_export(folder, record, rows, out_path):
         files = []
         for (ep, character), name in sorted(names.items()):
             target = work / name
-            shutil.copyfile(folder / "tracks" / f"{index[character]}.wav", target)
+            # Pieces deleted with the scissor tool are silenced in the exported track too.
+            write_track(folder / "tracks" / f"{index[character]}.wav", target,
+                        deleted_ranges(record.get("cuts"), index[character]))
             files.append(target)
 
         timeline = work / timeline_names({episode})[episode]

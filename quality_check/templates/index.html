@@ -11,7 +11,7 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
     <script type="module" src="{{ url_for('static', filename='app.js') }}"></script>
 </head>
-<body data-ffmpeg="{{ 'yes' if has_ffmpeg else 'no' }}">
+<body data-ffmpeg="{{ 'yes' if has_ffmpeg else 'no' }}" data-drive="{{ 'yes' if drive_ready else 'no' }}">
 <header class="topbar">
     <div class="topbar-inner">
         <img class="logo" src="{{ url_for('static', filename='zibanka_logo.png') }}" alt="Zibanka">
@@ -106,6 +106,25 @@
             {% endfor %}
         </div>
 
+        <!-- The original episode's vocal stem: optional, for checking overlaps -->
+        <div class="stem-card" id="stem-card" data-state="empty">
+            <div class="stem-card-empty">
+                <span class="stem-card-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3z"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+                </span>
+                <span><b>Original vocal stem</b> <span class="optional">optional</span><br>
+                    <span class="stem-card-meta">To check overlaps with the original dialogue</span></span>
+                <button type="button" class="secondary" id="stem-choose">Add vocal stem</button>
+            </div>
+            <div class="stem-card-filled">
+                <span class="status-dot" aria-hidden="true"></span>
+                <span class="stem-card-name"><b id="stem-name"></b><span id="stem-meta"></span></span>
+                <button type="button" class="icon-btn" id="stem-clear" aria-label="Remove the vocal stem">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                </button>
+            </div>
+        </div>
+
         <!-- Where the lines fall against the video -->
         <div class="fit" id="upload-fit" hidden>
             <div class="fit-strip" id="upload-strip"></div>
@@ -153,6 +172,15 @@
                 <button class="secondary" id="video-retry" type="button">Upload the video again</button>
             </div>
         </div>
+        <div class="job" id="job-stem" data-state="running" hidden>
+            <div class="job-head">
+                <span class="status-dot" aria-hidden="true"></span>
+                <h2>Original vocal stem</h2>
+                <span class="job-count" id="stem-count"></span>
+            </div>
+            <div class="job-track"><div class="job-bar" id="stem-bar"></div></div>
+            <p class="job-note" id="stem-note">Starting…</p>
+        </div>
         <button class="link-btn cancel-btn" id="dub-cancel" type="button">Cancel and start over</button>
     </section>
 </main>
@@ -169,6 +197,10 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4"/></svg>
                 New episode
             </button>
+            <a class="secondary" id="download-audio" href="#" download title="Every track mixed into one WAV, with the pieces you deleted left out">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14"/></svg>
+                Download audio
+            </a>
             <button class="export-btn" id="export-btn" type="button">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14"/></svg>
                 Export episode
@@ -188,6 +220,12 @@
             </div>
         </section>
 
+        <div class="stage-resize" id="stage-resize" role="separator" aria-orientation="vertical" tabindex="0"
+             aria-label="Resize the video" aria-valuemin="20" aria-valuemax="70" aria-valuenow="40"
+             title="Drag to resize the video (double-click: back to 4/10 of the screen)">
+            <span class="grip" aria-hidden="true"></span>
+        </div>
+
         <aside class="side" aria-label="Script and session">
             <div class="tabs" role="tablist">
                 <button class="tab" id="tab-script" role="tab" aria-selected="true" aria-controls="panel-script" type="button">Script</button>
@@ -205,6 +243,22 @@
                         <div><dt><span class="lg-slot"></span></dt><dd>Scripted slot, TCR IN to TCR OUT</dd></div>
                         <div><dt><span class="lg-wave"></span></dt><dd>Dubbed audio where it plays</dd></div>
                         <div><dt><span class="lg-over"></span></dt><dd>Audio running past TCR OUT</dd></div>
+                        <div><dt><span class="lg-split"></span></dt><dd>A split made with the scissor</dd></div>
+                        <div><dt><span class="lg-cut"></span></dt><dd>A deleted piece: silent, and left out of the download</dd></div>
+                        <div><dt><span class="lg-stem"></span></dt><dd>The original vocal stem, to spot overlaps</dd></div>
+                    </dl>
+                </section>
+                <section class="side-block">
+                    <h2>Shortcuts</h2>
+                    <dl class="keys">
+                        <div><dt><kbd>Space</kbd></dt><dd>Play or pause</dd></div>
+                        <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>One frame back or on (Shift: one second)</dd></div>
+                        <div><dt><kbd>+</kbd> <kbd>−</kbd></dt><dd>Zoom the waveform in or out (or Ctrl + wheel)</dd></div>
+                        <div><dt><kbd>Z</kbd></dt><dd>Zoom to the selected line</dd></div>
+                        <div><dt><kbd>C</kbd></dt><dd>Scissor on or off; right-click a piece to delete it</dd></div>
+                        <div><dt><kbd>Ctrl</kbd> <kbd>Z</kbd></dt><dd>Undo a split or delete (Shift: redo)</dd></div>
+                        <div><dt><kbd>Shift</kbd> + wheel</dt><dd>Move along the waveform</dd></div>
+                        <div><dt><kbd>1</kbd>–<kbd>9</kbd></dt><dd>Mute a track (Shift: solo)</dd></div>
                     </dl>
                 </section>
                 <p class="side-foot" id="file-meta"></p>
@@ -250,8 +304,51 @@
         </div>
     </div>
 
-    <!-- Lanes: one per character, on a shared time axis -->
-    <section class="lanes" id="lanes" aria-label="Character tracks"></section>
+    <!-- Waveform tools: scissor, zoom, lane height, the original vocal stem -->
+    <div class="wave-tools" id="wave-tools">
+        <div class="tool-group">
+            <button class="tool-btn" id="scissor-btn" type="button" aria-pressed="false"
+                    title="Scissor (C): click a line's audio to split it. Right-click a piece to delete it.">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.1 15.9M14.5 14.5 20 20M8.1 8.1 12 12"/></svg>
+                Scissor
+            </button>
+            <button class="tool-btn icon-only" id="undo-btn" type="button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
+            </button>
+            <button class="tool-btn icon-only" id="redo-btn" type="button" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>
+            </button>
+        </div>
+        <div class="tool-group zoom-group">
+            <button class="tool-btn icon-only" id="zoom-out" type="button" title="Zoom out (−)" aria-label="Zoom out">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M20 20l-4-4"/></svg>
+            </button>
+            <input type="range" id="zoom" min="0" max="1000" step="1" value="1000" aria-label="Time on screen"
+                   title="How much time the waveform shows: 6 seconds to 5 minutes (Ctrl + mouse wheel)">
+            <button class="tool-btn icon-only" id="zoom-in" type="button" title="Zoom in (+)" aria-label="Zoom in">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M8 11h6M11 8v6M20 20l-4-4"/></svg>
+            </button>
+            <output class="zoom-value" id="zoom-value" for="zoom">5 min</output>
+            <button class="tool-btn" id="zoom-line" type="button" title="Zoom to the selected line (Z)">Fit line</button>
+        </div>
+        <div class="tool-group">
+            <label class="tool-select" title="Lane height">
+                <span>Lanes</span>
+                <select id="lane-height">
+                    <option value="64">Compact</option>
+                    <option value="96" selected>Tall</option>
+                    <option value="136">Extra tall</option>
+                </select>
+            </label>
+            <button class="tool-btn stem-btn" id="stem-add" type="button" title="Add the original episode's vocal stem as a lane, to check overlaps">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+                Vocal stem
+            </button>
+        </div>
+    </div>
+
+    <!-- Lanes: one per track on a shared, zoomable time axis; the vocal stem last -->
+    <section class="lanes" id="lanes" aria-label="Tracks"></section>
 </main>
 
 <dialog class="dialog" id="export-dialog" aria-labelledby="export-title">
@@ -265,6 +362,25 @@
             Download ZIP
         </a>
         <button class="secondary" id="export-close" type="button">Close</button>
+    </div>
+</dialog>
+
+<dialog class="dialog stem-dialog" id="stem-dialog" aria-labelledby="stem-title">
+    <h2 id="stem-title">Add the original vocal stem</h2>
+    <p class="dialog-lead">The episode's dialogue, from the vocal-separation tool. It plays as its own lane, so you can
+        see and hear where the new audio overlaps the original voices.</p>
+    <input class="visually-hidden" type="file" id="stem-input" accept="{{ audio_types | join(',') }},audio/*">
+    <label class="stem-upload" for="stem-input" id="stem-drop">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 15v4h14v-4"/></svg>
+        <span><b>Upload the vocal stem</b> or drop it here</span>
+        <span class="drop-meta">WAV, FLAC, MP3, M4A, AAC or OGG, up to {{ max_stem_mb // 1024 }} GB</span>
+    </label>
+    <div class="stem-drive" id="stem-drive" hidden>
+        <p class="stem-drive-title">Or pick it from Google Drive</p>
+        <ul class="run-list" id="stem-drive-list" aria-label="Vocal stems in Google Drive"></ul>
+    </div>
+    <div class="dialog-actions">
+        <button class="secondary" id="stem-close" type="button">Cancel</button>
     </div>
 </dialog>
 

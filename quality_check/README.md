@@ -6,7 +6,8 @@ parser, pass 2 fit, timing rule, exporter helpers) and does not change V1.
 
 **Built so far:** Block 1 (upload), Block 2 (dubbing with the AD version 2 engine), Block 3
 (multitrack player), Block 4 (live script and subtitles), Block 5 (edit and regenerate a line),
-Block 6 (export).
+Block 6 (export), the Subtitle Edit-style review (zoomable waveform, scissor, resizable video) and
+the original vocal stem lane.
 
 Flow: add the audio and the video, **Review** the audio in sync with the picture, then **Export**.
 The upload page has one card for the audio and, below it, the script and the video:
@@ -18,6 +19,9 @@ The upload page has one card for the audio and, below it, the script and the vid
 - **Script**: optional, for an AD zip (to see its lines). A Dubbing Tool run brings its own, and the
   card says so.
 - **Video**: the episode picture.
+- **Original vocal stem** (optional): the episode's dialogue from the vocal-separation tool, uploaded
+  or picked from Google Drive. It plays as its own lane under the tracks, to check where the AD or
+  the dub overlaps the original voices. It can also be added later, from the review.
 
 Generating a dub from a script here (ElevenLabs, as AD version 2 does) is no longer on the page:
 the Dubbing Tool does that. The code is still used to regenerate an edited line.
@@ -217,10 +221,59 @@ the line fit. It never changes the audio; the reviewer decides whether to use th
 
 The session stays open after exporting, so the reviewer can keep working and export again.
 
-## Picture frame
+## The review screen
 
-The video sits in a 16:9 frame sized from the available height; the script panel gets the rest of
-the width. Landscape, square and phone (9:16) videos all play inside the frame without cropping.
+Laid out like Subtitle Edit: the video and the script on top, the transport, then the waveform
+across the whole width, filling the rest of the screen.
+
+- **Video size.** The video opens at 4/10 of the window's width, as tall as a 16:9 frame of that
+  width. Drag the handle between the video and the script (or focus it and use ← / →) to make it
+  anything from 2/10 to 7/10; double-click the handle to go back to 4/10. Any video shape plays
+  inside the frame without cropping.
+- **Zoom.** The waveform shows from 5 minutes down to 6 seconds across its width: the slider, the
+  − / + buttons, the − / + keys, or Ctrl + mouse wheel (around the pointer). **Fit line** (Z) fits
+  the selected line. Zoomed in to about 20 seconds or less, the waveform is drawn from the decoded
+  samples, not the 10 ms peaks, so it stays sharp down to single frames.
+- **Moving around.** While playing, the waveform rolls with the playhead (kept 3/10 in). Shift +
+  wheel, a sideways swipe, or the thin bar above the ruler (the whole episode, with the part on
+  screen outlined) moves the view; Play brings it back to the playhead.
+- **Lane height.** Compact, Tall (the default) or Extra tall.
+- **Saved.** Video size, zoom and lane height are kept in this browser for next time.
+
+## Scissor: split and delete
+
+**Scissor** (C) turns the pointer into a cut mark. Click inside a line's audio to split it there
+(on a lane with no script, inside any stretch of sound). Right-click any piece for **Delete this
+piece**, **Restore this piece**, **Play this piece**, or to remove the split either side. Ctrl+Z
+and Ctrl+Shift+Z undo and redo.
+
+- Nothing is cut from the tracks on disk. The review plays deleted pieces as silence (5 ms fades,
+  no clicks), and they are silenced the same way in what leaves the review:
+  - **Download audio**: every track mixed into one WAV (`<title>_qc.wav`, 24 kHz mono), with the
+    deleted pieces silent. The vocal stem is never in it. Works for AD and Dubbing reviews.
+  - **Export episode** (Dubbing reviews): the character tracks in the ZIP carry the cuts.
+- Cuts are saved with the session (`POST /session/<id>/cuts`), so they survive a reload.
+- Regenerating a line or changing its speed drops the cuts on that line's audio (and on lines it
+  moved), because the old cut points would land in the wrong place.
+
+## Original vocal stem
+
+Optional, for checking the AD (or a dub) against the original dialogue. Add it on the upload page
+(**Add vocal stem**, below the script and video) or in the review (**Vocal stem** in the waveform
+tools). Either way: upload the file, or pick it from Google Drive.
+
+- Up to 3 GB: WAV, FLAC, MP3, M4A, AAC or OGG. It is converted on the server to 24 kHz mono like
+  the other lanes. While that runs, the lane says so; the review is usable meanwhile.
+- It plays as the last lane, **Vocal stem**, with mute, solo and volume like the rest. Solo it with
+  one AD track to hear exactly where they collide. ✕ removes it.
+- It is never in **Download audio** or the export, and the scissor doesn't cut it.
+
+**Google Drive** (optional). Set in `quality_check/.env` (see `.env.example`):
+`GOOGLE_SERVICE_ACCOUNT_FILE` (the service account's JSON key, kept outside the repository) and
+`STEM_DRIVE_FOLDER_ID` (the folder the vocal-separation tool writes to: the part of its link after
+`/folders/`). Share that folder with the service account's e-mail address as a Viewer. The picker
+lists the audio files in that folder and in the folders directly inside it, newest first (40 at
+most). Without these settings the Drive list is simply not shown.
 
 ## How playback stays in sync (Block 3)
 
@@ -234,7 +287,11 @@ the width. Landscape, square and phone (9:16) videos all play inside the frame w
   media clock (`requestVideoFrameCallback`). If the smoothed difference exceeds one frame, the
   sources restart at the right offset behind a 10 ms fade. The transport shows the live offset.
 - Tracks are decoded at their own 24 kHz rate, so a 2-minute, 7-character episode needs about
-  90 MB of browser memory.
+  90 MB of browser memory. Long episodes need more: each 24 kHz lane takes about 345 MB per hour,
+  so a 106-minute AD review with two overlap tracks and the vocal stem holds about 2.4 GB in the
+  browser. That is a lot for one tab: on a machine with little memory, close other heavy tabs first.
+- **Deleted pieces** are silenced by a gain node per track, scheduled whenever the sources start
+  (no copy of the audio is made).
 
 ### Shortcuts
 
@@ -250,8 +307,13 @@ the width. Landscape, square and phone (9:16) videos all play inside the frame w
 | Shift + 1–9 | Solo that character |
 | V | Video's own sound on or off (off by default) |
 | S | Subtitles on or off |
+| + / − | Zoom the waveform in or out |
+| Z | Zoom to the selected line |
+| C | Scissor on or off (Esc: off) |
+| Ctrl + Z / Ctrl + Shift + Z | Undo or redo a split or delete |
 
-Click or drag anywhere on the lanes to scrub. Double-click a volume slider to reset it.
+Click or drag anywhere on the lanes to scrub. Ctrl + wheel zooms, Shift + wheel moves along.
+Double-click a volume slider to reset it. The same list is in the review's Summary and help tab.
 
 ## Sessions
 
@@ -260,7 +322,7 @@ video (and, for an AD zip, the ZIP until its tracks are converted). Uploaded Dub
 in `quality_check/runtime/uploads/`. Reloading the page reopens the session where it was (dubbing or
 review). If it is reloaded while an AD zip is still uploading, cancel and upload it again. *New
 episode* and *Cancel* delete the session (and stop dubbing before its next ElevenLabs request);
-anything older than 15 hours (sessions and uploaded ZIPs) is removed automatically. Quality Check only reads
+anything older than 15 hours (sessions, their vocal stems and uploaded ZIPs) is removed automatically. Quality Check only reads
 `v2/runtime`; it never changes or removes AD Tool V2's runs.
 
 ## Tests
