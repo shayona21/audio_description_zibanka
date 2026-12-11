@@ -2,14 +2,17 @@
 
     python -m quality_check.app
 
-Flow (one reviewer, one episode per session). The audio comes from one of two sources:
-generated here with ElevenLabs (as AD version 2 does), or taken from an AD version 2 run.
-  POST /check-script              validate the Excel instantly; nothing is stored
-  GET  /v2-runs                   finished AD version 2 runs on this server
-  GET  /v2-runs/<run>             a run's episodes (summaries), to pick one
-  POST /v2-runs                   upload an AD version 2 ZIP instead; answers like GET /v2-runs/<run>
-  POST /sessions                  script + settings (or run + episode) -> session; the dub is built
-                                  in the background
+Flow (one reviewer, one episode per session). The audio comes from one of three sources:
+generated here with ElevenLabs (as AD version 2 does), taken from an AD version 2 run (on this
+server, or its ZIP uploaded: "Upload Dubbing zip"), or the AD tool's ZIP ("Upload AD zip").
+  POST /check-script              validate the script instantly; nothing is stored
+  GET  /recent                    recent output on this server: Dubbing Tool runs and AD tool ZIPs
+  GET  /v2-runs/<run>             a Dubbing Tool run's episodes (summaries), to pick one
+  GET  /ad-runs/<run>             an AD tool ZIP's tracks
+  POST /v2-runs                   upload a Dubbing Tool ZIP; answers like GET /v2-runs/<run>
+  POST /sessions                  run + episode, or the AD ZIP's name and size (or its run on this
+                                  server), and an optional script -> session; built in the background
+  POST /session/<id>/audio        the AD tool's ZIP; unpacking and converting start when it arrives
   POST /session/<id>/video        the video uploads while the episode is being dubbed
   GET  /session/<id>              record plus live dubbing progress (polled by the page)
   POST /session/<id>/retry        after an error, resume (generated: from the failed line)
@@ -31,6 +34,7 @@ import tempfile
 import threading
 import time
 import uuid
+import zipfile
 
 from dotenv import dotenv_values
 from flask import Flask, abort, jsonify, render_template, request, send_file
@@ -47,17 +51,23 @@ from .dubbing import (DubCancelled, DubError, assemble, clip_lengths, dub_episod
 from .episode import summarize_episode
 from .exporting import build_export
 from .importing import RunError, V2Run
+from .uploaded_audio import (SCRIPT_TYPES, WRONG_ZIP_FOR_DUB, AudioError, ad_zip_tracks, audio_summary,
+                             build_review, common_title, convert_track, extract_member, read_script,
+                             script_summary, zip_kind)
 
 MB = 1024 * 1024
 MAX_SCRIPT_BYTES = 20 * MB
 MAX_VIDEO_BYTES = 500 * MB
-MAX_RUN_ZIP_BYTES = 500 * MB
+MAX_ZIP_BYTES = 1024 * MB       # an AD or Dubbing Tool ZIP; a 106-minute AD episode's ZIP is about 300 MB
+FREE_SPACE_MARGIN = 2 * 1024 * MB  # left free on the server after an AD ZIP is unpacked and converted
 VIDEO_TYPES = {".mp4": "video/mp4", ".m4v": "video/mp4",
                ".webm": "video/webm", ".mov": "video/quicktime"}
 SESSION_MAX_AGE_SECONDS = 15 * 60 * 60   # matches the Dubbing Tool: work started at night is used next morning
 SESSION_ID = re.compile(r"[0-9a-f]{32}")
+AD_RUN_ID = re.compile(r"[0-9a-f]{8}")       # an AD tool job id: its folder in the AD tool's output/
+AD_OUTPUT = "audio_description.zip"          # the AD tool's ZIP in each job folder
 RUN_ID = re.compile(r"(up-)?[0-9a-f]{32}")  # an AD version 2 job id, or "up-" + an uploaded ZIP's id
-ROWS_FILE = "rows.json"                     # an imported run's rows, taken from its report
+ROWS_FILE = "rows.json"                     # an imported run's (or uploaded audio's script) rows
 V2_OUTPUT = "AD_v2_output.zip"              # V2 writes each run's ZIP under this name in its job folder
 MAX_LISTED_RUNS = 30
 MAX_LINE_CHARS = 1500
@@ -82,16 +92,22 @@ def create_app(config=None):
             if value and not os.environ.get(key):
                 os.environ[key] = value
     app = Flask(__name__)
-    app.config.update(MAX_CONTENT_LENGTH=max(MAX_VIDEO_BYTES, MAX_RUN_ZIP_BYTES) + 5 * MB,
+    app.config.update(MAX_CONTENT_LENGTH=max(MAX_VIDEO_BYTES, MAX_ZIP_BYTES) + 5 * MB,
                       RUNTIME_DIR=HERE / "runtime",
                       # AD version 2's job folders; set AD_V2_RUNTIME_DIR if V2 runs from another checkout.
                       V2_RUNTIME_DIR=Path(os.environ.get("AD_V2_RUNTIME_DIR") or HERE.parent / "v2" / "runtime"),
+                      # The AD tool's job folders. On zibanka-server it runs from its own checkout
+                      # (text_to_audio), next to this one; set AD_TOOL_OUTPUT_DIR if it lives elsewhere.
+                      AD_OUTPUT_DIR=Path(os.environ.get("AD_TOOL_OUTPUT_DIR") or next(
+                          (path for path in (HERE.parent / "output", HERE.parent.parent / "text_to_audio" / "output")
+                           if path.is_dir()), HERE.parent / "output")),
                       SYNTHESIZE=None)
     if config:
         app.config.update(config)
     runtime = Path(app.config["RUNTIME_DIR"])
-    uploads = runtime / "uploads"     # AD version 2 ZIPs uploaded for import, kept 15 hours
+    uploads = runtime / "uploads"     # Dubbing Tool ZIPs uploaded for import, kept 15 hours
     v2_runtime = Path(app.config["V2_RUNTIME_DIR"])
+    ad_output = Path(app.config["AD_OUTPUT_DIR"])
     jobs = {}                 # session id -> live dubbing state (in memory, polled by the page)
     lock = threading.Lock()   # guards session.json read-modify-write and `jobs`
     line_locks = {}           # session id -> Lock: one regeneration at a time per session
@@ -145,6 +161,7 @@ def create_app(config=None):
                 lines.append(dict(line, edited=key in edits, original=edits.get(key, {}).get("original"),
                                   edited_by=edits.get(key, {}).get("by", "reviewer") if key in edits else None,
                                   status=take.get("status") or "", note=take.get("note") or "",
+                                  silent=bool(line.get("silent")),
                                   fit_speed=take["fit_speed"], needed_speed=take["needed_speed"],
                                   line_speed=line_speed_of(record, key),
                                   speed_set=key in (record.get("line_speeds") or {})))
@@ -240,11 +257,11 @@ def create_app(config=None):
     @app.errorhandler(413)
     def too_large(_error):
         return jsonify(error=f"Upload is too large. Limits: script {MAX_SCRIPT_BYTES // MB} MB, "
-                             f"video {MAX_VIDEO_BYTES // MB} MB."), 413
+                             f"video {MAX_VIDEO_BYTES // MB} MB, ZIP {MAX_ZIP_BYTES // MB} MB."), 413
 
     # ------------------------------------------------------------------ AD version 2 runs
     def run_zip(run_id):
-        """``(zip path, details)`` for a finished V2 run on this server or an uploaded ZIP."""
+        """``(zip path, details)`` for a finished V2 run on this server or an uploaded Dubbing Tool ZIP."""
         if not RUN_ID.fullmatch(run_id or ""):
             raise UploadError("Choose an AD Tool V2 run.", 404)
         if run_id.startswith("up-"):
@@ -259,7 +276,8 @@ def create_app(config=None):
             if details is not None and details.get("status") != "done":
                 details = None
         if details is None or not path.is_file():
-            raise UploadError("This AD Tool V2 run is no longer available. Choose another run or upload its ZIP.", 404)
+            raise UploadError("This AD Tool V2 run is no longer available. Choose another run, or download its "
+                              "ZIP and use Upload Dubbing zip.", 404)
         return path, details
 
     def read_run_record(folder):
@@ -304,6 +322,9 @@ def create_app(config=None):
             raise UploadError("Another line is being updated. Wait for it to finish.", 409)
         try:
             record = load_record(session_id)
+            if record.get("source") == "audio":
+                raise UploadError("This review plays the AD tool's tracks, so its lines can't be edited, "
+                                  "re-timed or exported here. Fix them in the AD tool.", 409)
             if record["status"] != "dubbed":
                 raise UploadError("The episode must finish dubbing before lines can be changed.", 409)
             yield record
@@ -326,8 +347,11 @@ def create_app(config=None):
 
     # ------------------------------------------------------------------ dubbing job
     def start_dubbing(session_id):
-        """Generated: dub (or resume) every line. Imported: the clips are in place; build the tracks."""
+        """Generated: dub (or resume) every line. Imported: the clips are in place; build the tracks.
+        Uploaded audio: convert every file, then measure where the script's lines are."""
         record = load_record(session_id)
+        if record.get("source") == "audio":
+            return start_audio_build(session_id, record)
         folder = runtime / session_id
         rows, summary = episode_rows(record)
         imported = record.get("source") == "v2"
@@ -364,16 +388,75 @@ def create_app(config=None):
         job["thread"] = threading.Thread(target=run, name=f"dub-{session_id[:8]}", daemon=True)
         job["thread"].start()
 
+    def start_audio_build(session_id, record):
+        """Unpack the AD ZIP one file at a time, convert each to 24 kHz mono, then find the script's lines."""
+        folder = runtime / session_id
+        archive = folder / "uploads" / "upload.zip"
+        job = {"phase": "extracting", "done": 0, "total": 0, "current": "Opening the ZIP", "cancel": False}
+        jobs[session_id] = job
+
+        def run():
+            try:
+                tracks = ad_zip_tracks(archive)
+                sizes = [size for _member, _label, size in tracks]
+                if shutil.disk_usage(folder).free < sum(sizes) + max(sizes) + FREE_SPACE_MARGIN:
+                    raise AudioError("Not enough free space on the server to unpack this ZIP. Delete old sessions "
+                                     "or free some space, then try again.")
+                files = [{"name": member.rsplit("/", 1)[-1], "label": label, "size_text": human_size(size)}
+                         for member, label, size in tracks]
+                update_record(session_id, files=files)
+                (folder / "tracks").mkdir(exist_ok=True)
+                job.update(phase="converting", total=len(tracks))
+                for i, (member, _label, _size) in enumerate(tracks):
+                    if job["cancel"]:
+                        return
+                    job.update(done=i, current=f"Unpacking and converting {files[i]['name']}")
+                    target = folder / "tracks" / f"{i}.wav"
+                    if target.is_file():            # a retry keeps the files already converted
+                        continue
+                    loose = folder / "uploads" / f"{i}{Path(member).suffix.lower()}"
+                    extract_member(archive, member, loose)
+                    try:
+                        convert_track(loose, target, files[i]["name"])
+                    finally:
+                        loose.unlink(missing_ok=True)   # one unpacked file on disk at a time
+                job.update(phase="measuring", done=len(tracks), current="Reading the waveforms")
+                rows = ([DialogueRow(**row) for row in json.loads((folder / ROWS_FILE).read_text(encoding="utf-8"))]
+                        if (folder / ROWS_FILE).is_file() else [])
+                labels = [item["label"] for item in files]
+                title = record["title"] or common_title([item["name"] for item in files]) or "AD tracks"
+                audio = build_review(folder, labels, rows, record.get("script_kind") or "ad", record["fps"],
+                                     report=lambda **state: job.update(state))
+                summary = audio_summary(title, labels, audio["lines"], record["fps"])
+                update_record(session_id, status="dubbed", audio=audio, summary=summary, title=title, error=None)
+                shutil.rmtree(folder / "uploads", ignore_errors=True)   # the converted tracks are kept
+                job.update(phase="done")
+            except Exception as exc:  # a bad ZIP, unreadable audio, disk full...: report, never crash silently
+                if folder.exists():
+                    message = str(exc) if isinstance(exc, AudioError) else f"Reading the ZIP failed: {exc}"
+                    update_record(session_id, status="error", error=message, failed_row=None)
+                job.update(phase="error")
+
+        job["thread"] = threading.Thread(target=run, name=f"audio-{session_id[:8]}", daemon=True)
+        job["thread"].start()
+
     # ------------------------------------------------------------------ pages and endpoints
     @app.get("/")
     def index():
         return render_template("index.html", frame_rates=SUPPORTED_FPS, min_speed=MIN_FIT_SPEED,
                                max_speed=MAX_FIT_SPEED, has_ffmpeg=shutil.which("ffmpeg") is not None,
                                max_video_mb=MAX_VIDEO_BYTES // MB, max_script_mb=MAX_SCRIPT_BYTES // MB,
-                               max_run_mb=MAX_RUN_ZIP_BYTES // MB)
+                               max_zip_mb=MAX_ZIP_BYTES // MB)
 
     @app.post("/check-script")
     def check_script():
+        if request.form.get("source") == "audio":
+            script = require_audio_script()
+            fps, sheet_name = read_settings()
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / f"script{Path(script.filename).suffix.lower()}"
+                save_limited(script, path, MAX_SCRIPT_BYTES, "script")
+                return jsonify(summary=parse_audio_script(path, fps, sheet_name)[2])
         script = require_script()
         fps, sheet_name = read_settings()
         with tempfile.TemporaryDirectory() as folder:
@@ -382,37 +465,194 @@ def create_app(config=None):
             _rows, summary = parse_script(path, fps, sheet_name)
         return jsonify(summary=summary)
 
-    @app.get("/v2-runs")
-    def list_runs():
-        """Finished AD version 2 runs on this server, newest first."""
+    def ad_run(run_id):
+        """``(zip path, tracks)`` for a finished AD tool job on this server."""
+        if not AD_RUN_ID.fullmatch(run_id or ""):
+            raise UploadError("Choose an AD tool run.", 404)
+        folder = ad_output / run_id
+        path = folder / AD_OUTPUT
+        # While a job runs, its ZIP is being written and its clips/ and tracks/ folders exist.
+        if not path.is_file() or (folder / "clips").exists() or (folder / "tracks").exists():
+            raise UploadError("This AD tool run is no longer on the server. Upload its ZIP instead.", 404)
+        try:
+            return path, ad_zip_tracks(path)
+        except AudioError as exc:
+            raise UploadError(str(exc)) from None
+
+    def ad_run_name(tracks):
+        return common_title([member.rsplit("/", 1)[-1] for member, _label, _size in tracks]) or "AD tracks"
+
+    @app.get("/recent")
+    def recent_runs():
+        """Finished output on this server, newest first: Dubbing Tool runs and AD tool ZIPs."""
         runs = []
         if v2_runtime.is_dir():
             for folder in v2_runtime.iterdir():
                 details = read_run_record(folder) if SESSION_ID.fullmatch(folder.name) else None
                 if details and details.get("status") == "done" and (folder / V2_OUTPUT).is_file():
-                    runs.append({"id": folder.name, "name": details.get("download_name") or V2_OUTPUT,
+                    runs.append({"kind": "dub", "id": folder.name, "name": details.get("download_name") or V2_OUTPUT,
                                  "finished": details.get("finished") or details.get("created") or 0,
-                                 "rows": details.get("rows"), "fps": details.get("fps"),
                                  "episodes": details.get("episodes") or []})
+        if ad_output.is_dir():
+            for folder in ad_output.iterdir():
+                if not AD_RUN_ID.fullmatch(folder.name):
+                    continue
+                try:
+                    path, tracks = ad_run(folder.name)
+                except UploadError:
+                    continue
+                runs.append({"kind": "ad", "id": folder.name, "name": ad_run_name(tracks),
+                             "finished": path.stat().st_mtime, "tracks": len(tracks)})
         runs.sort(key=lambda run: run["finished"], reverse=True)
         return jsonify(runs=runs[:MAX_LISTED_RUNS])
+
+    @app.get("/ad-runs/<run_id>")
+    def ad_run_details(run_id):
+        path, tracks = ad_run(run_id)
+        return jsonify(id=run_id, name=ad_run_name(tracks), size=human_size(path.stat().st_size),
+                       tracks=[{"name": member.rsplit("/", 1)[-1], "label": label, "size": size}
+                               for member, label, size in tracks])
 
     @app.get("/v2-runs/<run_id>")
     def run_details(run_id):
         return jsonify(describe_run(run_id))
 
+    # ------------------------------------------------------------------ uploaded audio
+    def require_audio_script():
+        upload = request.files.get("script")
+        if upload is None or Path(upload.filename or "").suffix.lower() not in SCRIPT_TYPES:
+            raise UploadError("The script must be an Excel workbook (.xlsx) or a .csv file.")
+        return upload
+
+    def parse_audio_script(path, fps, sheet_name):
+        """``(rows, kind, summary)`` of the optional script that goes with uploaded audio."""
+        try:
+            rows, kind = read_script(path, fps, sheet_name)
+            return rows, kind, script_summary(rows, kind, fps)
+        except ValueError as exc:  # WorkbookValidationError, EpisodeError and read errors
+            raise UploadError(str(exc)) from None
+
+    def create_audio_session():
+        """The AD tool's ZIP (and maybe its script): the session is made first, then the ZIP uploads
+        while the video does, and unpacking starts when it arrives."""
+        server_zip = None
+        if request.form.get("ad_run"):          # a ZIP the AD tool left on this server: nothing to upload
+            server_zip, tracks = ad_run(request.form["ad_run"])
+            name, size = f"{ad_run_name(tracks)}.zip", server_zip.stat().st_size
+        else:
+            name = Path(request.form.get("zip_name") or "").name
+            try:
+                size = int(request.form.get("zip_size") or 0)
+            except ValueError:
+                size = 0
+        if Path(name).suffix.lower() != ".zip":
+            raise UploadError("Choose the ZIP the AD tool delivered (.zip).")
+        if size <= 0:
+            raise UploadError(f"{name} is empty.")
+        if size > MAX_ZIP_BYTES:
+            raise UploadError(f"{name} is larger than {MAX_ZIP_BYTES // MB} MB.")
+        try:
+            check_ffmpeg()  # every track is converted with it
+        except RuntimeError as exc:
+            raise UploadError(str(exc), 503) from None
+        fps, sheet_name = read_settings()
+        script = request.files.get("script")
+        if script is not None and not script.filename:
+            script = None
+        if script is not None:
+            script = require_audio_script()
+
+        remove_old_sessions()
+        runtime.mkdir(parents=True, exist_ok=True)
+        # The ZIP, then its tracks unpacked (WAV hardly compresses): checked again once its contents are known.
+        if shutil.disk_usage(runtime).free < 3 * size + FREE_SPACE_MARGIN:
+            raise UploadError("Not enough free space on the server for this ZIP. Delete old sessions or free "
+                              "some space, then try again.", 507)
+        session_id = uuid.uuid4().hex
+        folder = runtime / session_id
+        folder.mkdir(parents=True)
+        try:
+            kind, script_info, rows = None, None, []
+            if script is not None:
+                path = folder / f"script{Path(script.filename).suffix.lower()}"
+                script_size = save_limited(script, path, MAX_SCRIPT_BYTES, "script")
+                rows, kind, _summary = parse_audio_script(path, fps, sheet_name)
+                (folder / ROWS_FILE).write_text(json.dumps([row.__dict__ for row in rows]), encoding="utf-8")
+                script_info = {"name": script.filename, "size": human_size(script_size)}
+            episodes = {row.episode for row in rows if row.episode}
+            # Without an episode number, the title comes from the track names once the ZIP is open.
+            title = f"Episode {episodes.pop()}" if len(episodes) == 1 else ""
+            record = {"session_id": session_id, "status": "uploading", "created": time.time(), "source": "audio",
+                      "title": title, "fps": fps, "sheet": sheet_name, "script": script_info, "script_kind": kind,
+                      "zip": {"name": name, "size": size, "size_text": human_size(size)}, "files": [],
+                      "summary": audio_summary(title or Path(name).stem, [], [], fps),
+                      "audio": None, "video": None, "error": None, "failed_row": None,
+                      "takes": {}, "edits": {}, "line_speeds": {}}
+            (folder / "uploads").mkdir()
+            if server_zip is not None:
+                # A hard link when both apps share a disk (instant, no space), else a copy.
+                try:
+                    os.link(server_zip, folder / "uploads" / "upload.zip")
+                except OSError:
+                    shutil.copyfile(server_zip, folder / "uploads" / "upload.zip")
+                record.update(status="dubbing", zip={**record["zip"], "server": True})
+            save_record(record)
+        except BaseException:
+            shutil.rmtree(folder, ignore_errors=True)
+            raise
+        if server_zip is not None:
+            start_dubbing(session_id)
+        return jsonify(public(record)), 201
+
+    @app.post("/session/<session_id>/audio")
+    def attach_audio(session_id):
+        """The AD tool's ZIP. When it has arrived, unpacking and conversion start."""
+        folder = session_dir(session_id)
+        record = load_record(session_id)
+        if record.get("source") != "audio":
+            abort(404)
+        if record["status"] != "uploading":
+            raise UploadError("The ZIP for this review has already been received.", 409)
+        upload = request.files.get("zip")
+        if upload is None or Path(upload.filename or "").suffix.lower() != ".zip":
+            raise UploadError("Choose the ZIP the AD tool delivered (.zip).")
+        temp = folder / "uploads" / "upload.zip.partial"
+        try:
+            save_limited(upload, temp, MAX_ZIP_BYTES, "ZIP")
+        except BaseException:
+            temp.unlink(missing_ok=True)
+            raise
+        temp.replace(folder / "uploads" / "upload.zip")
+        with lock:
+            record = load_record(session_id)
+            started = record["status"] == "uploading"
+            if started:
+                record["status"] = "dubbing"
+                save_record(record)
+        if started:
+            start_dubbing(session_id)
+        return jsonify(public(record)), 201
+
     @app.post("/v2-runs")
     def upload_run():
-        """Upload an AD version 2 ZIP (a run made elsewhere); kept 15 hours, then removed."""
+        """Upload a Dubbing Tool ZIP (a run made elsewhere, or no longer on the server); kept 15 hours."""
         upload = request.files.get("dub")
         if upload is None or Path(upload.filename or "").suffix.lower() != ".zip":
-            raise UploadError("Choose the ZIP that AD Tool V2 delivered (.zip).")
+            raise UploadError("Choose the ZIP the Dubbing Tool delivered (.zip).")
         remove_old_sessions()
         uploads.mkdir(parents=True, exist_ok=True)
         token = uuid.uuid4().hex
         path = uploads / f"{token}.zip"
         try:
-            size = save_limited(upload, path, MAX_RUN_ZIP_BYTES, "ZIP")
+            size = save_limited(upload, path, MAX_ZIP_BYTES, "ZIP")
+            try:
+                with zipfile.ZipFile(path) as archive:
+                    kind = zip_kind(archive.namelist())
+            except zipfile.BadZipFile:
+                raise UploadError("This file is not a ZIP that can be opened. Upload the ZIP the Dubbing Tool "
+                                  "delivered, as it was downloaded.") from None
+            if kind == "ad":
+                raise UploadError(WRONG_ZIP_FOR_DUB)
             path.with_suffix(".json").write_text(json.dumps({"name": Path(upload.filename).name,
                                                              "size": human_size(size)}), encoding="utf-8")
             info = describe_run(f"up-{token}")
@@ -426,6 +666,8 @@ def create_app(config=None):
     def create_session():
         if request.form.get("source") == "v2":
             return create_import_session()
+        if request.form.get("source") == "audio":
+            return create_audio_session()
         script = require_script()
         fps, sheet_name = read_settings()
         try:
@@ -505,6 +747,9 @@ def create_app(config=None):
         job = jobs.get(session_id)
         if job and job["thread"].is_alive():
             raise UploadError("This episode is still being dubbed.", 409)
+        current = load_record(session_id)
+        if current.get("source") == "audio" and current["status"] == "uploading":
+            raise UploadError("The ZIP has not been uploaded yet.", 409)
         record = update_record(session_id, status="dubbing", error=None, failed_row=None)
         start_dubbing(session_id)
         return jsonify(public(record))

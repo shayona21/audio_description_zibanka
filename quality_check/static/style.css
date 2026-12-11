@@ -140,48 +140,65 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 .icon-btn svg { width: 16px; height: 16px; }
 .slot.is-busy .link-btn, .slot.is-busy .icon-btn { visibility: hidden; }
 
-/* ---------- Where the dub comes from ---------- */
-.source {
-    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px;
-    margin-bottom: 16px; padding: 4px; border-radius: 12px; background: var(--paper);
+/* ---------- The audio: two coloured ZIP buttons, or recent output on this server ---------- */
+.audio-slot { margin-bottom: 16px; }
+.audio-slot .filled { min-height: 0; }
+.slot:not([data-state="empty"]) .audio-pick { display: none; }
+.zip-buttons { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.zip-btn {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    min-height: 104px; padding: 18px 20px; border-radius: 14px; color: #fff; cursor: pointer;
+    box-shadow: 0 1px 2px rgba(20, 33, 44, 0.12), 0 6px 18px -8px rgba(20, 33, 44, 0.35);
+    transition: transform 140ms, box-shadow 140ms, filter 140ms;
 }
-.source-opt {
-    display: flex; flex-direction: column; align-items: flex-start; gap: 1px; padding: 9px 14px;
-    border: 0; border-radius: 9px; background: none; color: var(--muted); text-align: left;
+.zip-btn svg { width: 24px; height: 24px; margin-bottom: 8px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.zip-btn b { font-size: 17px; font-weight: 700; }
+.zip-btn span { font-size: 13px; opacity: 0.92; }
+.zip-btn:hover, .zip-btn.is-dragover { transform: translateY(-1px); filter: brightness(1.06); box-shadow: 0 2px 4px rgba(20, 33, 44, 0.14), 0 10px 24px -8px rgba(20, 33, 44, 0.45); }
+.zip-btn.is-dragover { outline: 3px solid rgba(255, 255, 255, 0.9); outline-offset: -6px; }
+.zip-btn-ad { background: linear-gradient(135deg, #f59e2b 0%, #e8590c 100%); }
+.zip-btn-dub { background: linear-gradient(135deg, #1f6fc4 0%, #0f9d8f 100%); }
+#zip-ad-input:focus-visible ~ .audio-pick .zip-btn-ad,
+#zip-dub-input:focus-visible ~ .audio-pick .zip-btn-dub { box-shadow: var(--focus); }
+.recent-toggle {
+    display: block; margin: 12px auto 0; padding: 4px 8px; border: 0; border-radius: 6px; background: none;
+    color: var(--brand); font-size: 14px; font-weight: 500; cursor: pointer;
 }
-.source-opt b { color: var(--ink); font-size: 14.5px; font-weight: 600; }
-.source-opt span { font-size: 12.5px; }
-.source-opt[aria-checked="true"] { background: var(--surface); box-shadow: 0 0 0 1px var(--line), 0 1px 3px rgba(20, 33, 44, 0.08); }
-.source-opt[aria-checked="true"] b { color: var(--brand); }
-.source-opt:hover:not([aria-checked="true"]) { background: rgba(255, 255, 255, 0.6); }
-
-/* AD Tool V2 run: pick a run on the server, or upload its ZIP */
-.run-pick {
-    height: 100%; min-height: 176px; display: flex; flex-direction: column; gap: 10px; padding: 14px;
-    border: 1.5px dashed var(--line-strong); border-radius: 12px; background: #fafbfb;
-    transition: border-color 140ms, background 140ms;
-}
-.slot.is-dragover .run-pick { border-color: var(--brand); background: var(--brand-soft); }
-.slot:not([data-state="empty"]) .run-pick { display: none; }
-.run-pick-head { display: flex; align-items: center; gap: 8px; }
-.run-pick-head .drop-icon { width: 20px; height: 20px; margin: 0; }
-.run-list { display: flex; flex-direction: column; gap: 4px; max-height: 170px; overflow: auto; list-style: none; }
+.recent-toggle::after { content: ""; display: inline-block; width: 6px; height: 6px; margin-left: 9px; vertical-align: middle;
+    border-right: 1.6px solid currentColor; border-bottom: 1.6px solid currentColor; transform: translateY(-3px) rotate(45deg); transition: transform 140ms; }
+.recent-toggle[aria-expanded="true"]::after { transform: translateY(1px) rotate(225deg); }
+.recent-toggle:hover { background: var(--brand-soft); }
+.recent-toggle:focus-visible { box-shadow: var(--focus); outline: none; }
+.recent-list { margin-top: 10px; }
+.run-list { display: flex; flex-direction: column; gap: 4px; max-height: 236px; overflow: auto; list-style: none; }
 .run-item {
-    width: 100%; display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
-    padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
+    width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px;
+    padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
     font-size: 13.5px; text-align: left;
 }
 .run-item:hover { border-color: var(--brand); background: var(--brand-soft); }
 .run-item b { min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.run-item span { flex: 0 0 auto; color: var(--faint); font-size: 12.5px; }
-.run-empty { padding: 4px 2px; color: var(--faint); font-size: 13px; }
-.run-upload {
-    margin-top: auto; display: flex; flex-direction: column; align-items: center; padding-top: 10px;
-    border-top: 1px solid var(--line); color: var(--muted); font-size: 13.5px; text-align: center; cursor: pointer;
-}
-.run-upload u { color: var(--brand); text-decoration-thickness: 1px; text-underline-offset: 3px; }
-.run-upload .drop-meta { margin-top: 2px; }
-.visually-hidden:focus-visible + .run-pick .run-upload { border-radius: 6px; box-shadow: var(--focus); }
+.run-item > span:last-child { color: var(--faint); font-size: 12.5px; }
+.run-empty { padding: 8px 2px; color: var(--faint); font-size: 13px; text-align: center; }
+.kind-tag { flex: 0 0 auto; padding: 1px 8px; border-radius: 99px; color: #fff; font-size: 11.5px; font-weight: 600; line-height: 18px; }
+.kind-tag:empty { display: none; }
+.kind-tag[data-kind="ad"] { background: #e8590c; }
+.kind-tag[data-kind="dub"] { background: #1f6fc4; }
+.track-list { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; list-style: none; }
+.track-list li { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 6px 10px;
+    border: 1px solid var(--line); border-radius: 8px; font-size: 13.5px; }
+.track-list b { min-width: 0; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.track-list span { flex: 0 0 auto; color: var(--faint); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+
+/* Script: with a Dubbing Tool run it comes with the run, so the slot shows that instead of a drop zone */
+.slot[data-state="included"] .status-dot { background: var(--ok); }
+.slot[data-state="included"] .filled { background: var(--paper); border-style: dashed; }
+.slot[data-state="included"] .filled-head .icon-btn { display: none; }
+.fps-field { display: inline-flex; align-items: center; gap: 8px; margin-top: 10px; color: var(--muted); font-size: 13px; }
+.fps-field select { height: 30px; padding: 0 28px 0 10px; border: 1px solid var(--line-strong); border-radius: 7px; appearance: none; cursor: pointer;
+    background: var(--surface) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%235e6a75' stroke-width='2.4' stroke-linecap='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 9px center;
+    font-size: 13px; }
+.fps-field select:focus { border-color: var(--brand); box-shadow: var(--focus); outline: none; }
 .filled-body .field { margin-bottom: 10px; }
 .filled-body .field select { height: 36px; }
 
@@ -215,16 +232,7 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 .fit-note.warn::before { background: var(--accent); }
 .fit-note.bad::before { background: var(--bad); }
 
-/* ---------- Options ---------- */
-.options {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    margin-top: 18px; color: var(--muted); font-size: 13.5px;
-}
-.options-summary { display: flex; align-items: center; gap: 6px; }
-.settings {
-    display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px;
-    margin-top: 12px; padding: 16px; border-radius: var(--radius); background: var(--paper);
-}
+/* ---------- Fields ---------- */
 .field { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 500; }
 .field select, .field input {
     height: 40px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: 8px;
@@ -235,13 +243,6 @@ svg { fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round
 .field input::placeholder { color: var(--faint); }
 .field select:focus, .field input:focus { border-color: var(--brand); box-shadow: var(--focus); outline: none; }
 .field select:disabled, .field input:disabled { background: var(--paper); color: var(--faint); cursor: not-allowed; }
-
-.format-help {
-    margin-top: 12px; padding: 14px 16px; border-radius: var(--radius); background: var(--paper);
-    color: var(--muted); font-size: 13.5px;
-}
-.format-help ul { margin: 8px 0; padding-left: 18px; }
-.format-help b { color: var(--ink); font-weight: 600; }
 
 .alert {
     margin-top: 16px; padding: 12px 14px; border-radius: var(--radius);
@@ -397,6 +398,8 @@ kbd {
 .badge { padding: 0 6px; border-radius: 99px; font-size: 11px; font-weight: 600; line-height: 18px; font-variant-numeric: tabular-nums; }
 .badge-over { background: #fff1e6; color: #b2470b; }
 .badge-late { background: #f1f3f5; color: var(--muted); }
+.lines-empty { padding: 18px 16px; color: var(--muted); font-size: 14px; list-style: none; }
+.badge-silent { background: var(--bad-soft); color: var(--bad); }
 .badge-edit { background: var(--brand-soft); color: var(--brand); }
 .badge-speed { background: #eef7f1; color: var(--ok); }
 .badge-speed.is-set { background: var(--brand-soft); color: var(--brand); }
@@ -589,13 +592,12 @@ kbd {
     .step + .step::before { width: 10px; margin-right: 4px; }
     .upload-view { padding-top: 28px; }
     .panel { padding: 16px; }
-    .slots, .settings { grid-template-columns: 1fr; }
+    .slots, .zip-buttons { grid-template-columns: 1fr; }
     .dub-view { padding-top: 28px; }
     .transport-right { gap: 10px; }
     .mix input[type="range"] { width: 70px; }
     .timecode { font-size: 17px; }
     .drop, .filled { min-height: 150px; }
-    .options { flex-direction: column; align-items: flex-start; gap: 4px; }
     .review-head { flex-direction: column; align-items: flex-start; }
 }
 @media (prefers-reduced-motion: reduce) {

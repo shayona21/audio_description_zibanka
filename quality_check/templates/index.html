@@ -28,54 +28,53 @@
 <main class="upload-view" id="upload-view">
     <div class="page-title">
         <h1>Dubbing Quality Check</h1>
-        <p>Add one episode's dub and video, then review the dub against the picture.</p>
+        <p>Add the audio and its video, then check them together.</p>
     </div>
 
-    <form id="upload-form" class="panel" novalidate>
-        <div class="source" role="radiogroup" aria-label="Where the dubbed audio comes from">
-            <button type="button" class="source-opt" role="radio" aria-checked="true" data-source="generate">
-                <b>Generate from the script</b>
-                <span>Dub the Excel with ElevenLabs now</span>
-            </button>
-            <button type="button" class="source-opt" role="radio" aria-checked="false" data-source="v2">
-                <b>Use AD Tool V2 audio</b>
-                <span>Review a run that is already dubbed</span>
-            </button>
+    <form id="upload-form" class="panel" novalidate data-frame-rates="{{ frame_rates | join(',') }}">
+        <!-- The audio: a ZIP from either tool, or a recent output on this server -->
+        <div class="slot audio-slot" id="audio-slot" data-state="empty">
+            <input class="visually-hidden" type="file" id="zip-ad-input" accept=".zip,application/zip">
+            <input class="visually-hidden" type="file" id="zip-dub-input" accept=".zip,application/zip">
+            <div class="audio-pick">
+                <div class="zip-buttons">
+                    <label class="zip-btn zip-btn-ad" for="zip-ad-input" data-zip-kind="ad">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 15v4h14v-4"/></svg>
+                        <b>Upload AD zip</b>
+                        <span>From the AD tool</span>
+                    </label>
+                    <label class="zip-btn zip-btn-dub" for="zip-dub-input" data-zip-kind="dub">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5M5 15v4h14v-4"/></svg>
+                        <b>Upload Dubbing zip</b>
+                        <span>From the Dubbing Tool</span>
+                    </label>
+                </div>
+                <button type="button" class="recent-toggle" id="recent-toggle" aria-expanded="false" aria-controls="recent-list">
+                    Or check the server for recent output
+                </button>
+                <ul class="run-list recent-list" id="recent-list" aria-label="Recent output on this server" hidden></ul>
+            </div>
+            <div class="filled" aria-live="polite">
+                <div class="filled-head">
+                    <span class="status-dot" aria-hidden="true"></span>
+                    <div class="filled-name">
+                        <strong id="audio-name"></strong>
+                        <span id="audio-size"></span>
+                    </div>
+                    <span class="kind-tag" id="audio-tag"></span>
+                    <button type="button" class="icon-btn" data-clear="audio" aria-label="Remove the audio and choose again">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+                    </button>
+                </div>
+                <div class="filled-body" id="audio-body"></div>
+                <div class="slot-progress" aria-hidden="true"><div class="slot-progress-bar" id="audio-progress"></div></div>
+            </div>
         </div>
 
         <div class="slots">
-            <!-- AD Tool V2 run: pick one on this server, or upload its ZIP -->
-            <div class="slot" id="run-slot" data-state="empty" hidden>
-                <input class="visually-hidden" type="file" id="run-input" accept=".zip,application/zip">
-                <div class="run-pick">
-                    <div class="run-pick-head">
-                        <svg class="drop-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h10"/></svg>
-                        <span class="drop-title">AD Tool V2 run</span>
-                    </div>
-                    <ul class="run-list" id="run-list" aria-label="Finished AD Tool V2 runs"></ul>
-                    <label class="run-upload" for="run-input"><span>Or drop its ZIP here, or <u>browse</u></span>
-                        <span class="drop-meta">.zip from AD Tool V2, up to {{ max_run_mb }} MB</span></label>
-                </div>
-                <div class="filled" aria-live="polite">
-                    <div class="filled-head">
-                        <span class="status-dot" aria-hidden="true"></span>
-                        <div class="filled-name">
-                            <strong id="run-name"></strong>
-                            <span id="run-size"></span>
-                        </div>
-                        <button type="button" class="link-btn" data-replace="run">Change</button>
-                        <button type="button" class="icon-btn" data-clear="run" aria-label="Remove run">
-                            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
-                        </button>
-                    </div>
-                    <div class="filled-body" id="run-body"></div>
-                    <div class="slot-progress" aria-hidden="true"><div class="slot-progress-bar" id="run-progress"></div></div>
-                </div>
-            </div>
-
             {% for slot in [
-                {'kind': 'script', 'title': 'Script', 'hint': 'Drop the Excel here, or', 'meta': '.xlsx, one episode, up to ' ~ max_script_mb ~ ' MB',
-                 'accept': '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                {'kind': 'script', 'title': 'Script', 'hint': 'Optional. Drop it here, or', 'meta': 'The AD script (.xlsx or .csv), to see the lines',
+                 'accept': '.xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
                  'icon': '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>'},
                 {'kind': 'video', 'title': 'Video', 'hint': 'Drop the episode video here, or', 'meta': 'MP4 recommended, up to ' ~ max_video_mb ~ ' MB',
                  'accept': '.mp4,.m4v,.webm,.mov,video/mp4,video/webm,video/quicktime',
@@ -96,7 +95,6 @@
                             <strong id="{{ slot.kind }}-name"></strong>
                             <span id="{{ slot.kind }}-size"></span>
                         </div>
-                        <button type="button" class="link-btn" data-replace="{{ slot.kind }}">Replace</button>
                         <button type="button" class="icon-btn" data-clear="{{ slot.kind }}" aria-label="Remove {{ slot.title | lower }}">
                             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
                         </button>
@@ -108,51 +106,17 @@
             {% endfor %}
         </div>
 
-        <!-- Where the script's lines fall against the video -->
+        <!-- Where the lines fall against the video -->
         <div class="fit" id="upload-fit" hidden>
             <div class="fit-strip" id="upload-strip"></div>
             <p class="fit-note" id="upload-fit-note"></p>
-        </div>
-
-        <div class="options">
-            <p class="options-summary">
-                <span id="settings-summary">25 fps, first worksheet</span>
-                <button type="button" class="link-btn" id="settings-toggle" aria-expanded="false" aria-controls="settings">Change</button>
-            </p>
-            <button type="button" class="link-btn" id="format-toggle" aria-expanded="false" aria-controls="format-help">What to upload</button>
-        </div>
-
-        <div class="settings" id="settings" hidden>
-            <label class="field">
-                <span>Timecode frame rate</span>
-                <select id="fps">
-                    {% for fps in frame_rates %}
-                    <option value="{{ fps }}"{% if fps == 25 %} selected{% endif %}>{{ fps }} fps</option>
-                    {% endfor %}
-                </select>
-            </label>
-            <label class="field">
-                <span>Worksheet</span>
-                <input id="sheet-name" type="text" placeholder="First worksheet" autocomplete="off" spellcheck="false">
-            </label>
-        </div>
-
-        <div class="format-help" id="format-help" hidden>
-            <p><b>Generate</b>: the script in the same workbook format as AD version 2, for one episode. Headers in row 1:
-                EP NO, TCR IN, TCR OUT, CHARACTERS, VOICE ID and TARGET DIALOGUE. Each line is sent to ElevenLabs with
-                its VOICE ID and audio tags such as [laughing], then fitted to its slot with FFmpeg (0.80x to 1.20x) as
-                AD version 2 does. A line that would need more is left at 1.00x and marked for manual review.</p>
-            <p><b>AD Tool V2 audio</b>: a finished run on this server, or the ZIP AD Tool V2 delivered. Pick the episode;
-                its lines are used as AD Tool V2 made them, Gemini rewrites included, with no new ElevenLabs request.
-                Only the ZIP's processing report and line clips are read, so no frame rate or worksheet is needed.</p>
-            <p><b>Video</b>: the episode picture, starting at 00:00:00:00 like the dubbed tracks.</p>
         </div>
 
         <p class="alert" id="form-error" role="alert" hidden></p>
 
         <button class="primary" id="load-btn" type="submit" disabled>
             <span class="primary-fill" id="load-fill"></span>
-            <span class="primary-label" id="load-label">Add the script and video to continue</span>
+            <span class="primary-label" id="load-label">Add the audio and the video to continue</span>
         </button>
     </form>
 </main>

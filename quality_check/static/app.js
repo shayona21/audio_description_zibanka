@@ -4,7 +4,9 @@ import { ScriptPanel, renderDialogue } from './script.js';
 
 const $ = id => document.getElementById(id);
 const MB = 1024 * 1024;
-const LIMITS = { script: 20 * MB, video: 500 * MB, run: 500 * MB };
+const LIMITS = { script: 20 * MB, video: 500 * MB, zip: 1024 * MB };
+const AUDIO_EXT = ['.wav', '.mp3', '.m4a', '.aac', '.flac', '.ogg'];
+const MAX_TRACKS = 8;
 const POLL_MS = 800;
 const PREROLL = 0.75;     // seconds of picture before a line when auditioning it
 const POSTROLL = 0.4;     // and after it
@@ -15,12 +17,18 @@ const CAST_COLOURS = ['#2563a8', '#d9480f', '#2b8a3e', '#9c36b5', '#c2255c',
                       '#0b7285', '#b35c00', '#5f3dc4', '#5c940d', '#495057'];
 const colourFor = i => CAST_COLOURS[i % CAST_COLOURS.length];
 
+// The frame rates a script's timecodes may use (AD version 2's list), from the page.
+const FRAME_RATES = document.getElementById('upload-form').dataset.frameRates.split(',').map(Number);
+
 const state = {
-    source: 'generate',   // 'generate': dub the script here; 'v2': review an AD Tool V2 run
+    fps: 25,              // the optional script's timecode frame rate (an AD zip's script)
     script: { file: null, status: 'empty', summary: null, error: '', check: 0 },
-    // The chosen AD Tool V2 run: details = { id, name, fps, episodes: [summary] }
-    run: { status: 'empty', id: null, name: '', meta: '', details: null, episode: null, error: '', check: 0, xhr: null },
-    runs: { status: 'idle', list: [] },     // finished runs on this server
+    // The audio to review. kind: 'ad' (the AD tool's tracks) or 'dub' (a Dubbing Tool run);
+    // from: 'upload' (one of the two ZIP buttons) or 'server' (a recent output on this server).
+    // An AD zip uploads once the review starts; a Dubbing zip uploads at once, to list its episodes.
+    audio: { kind: null, from: null, file: null, name: '', meta: '', status: 'empty', error: '', tracks: [],
+             runId: null, details: null, episode: null, loaded: 0, phase: '', xhr: null, check: 0 },
+    recent: { open: false, status: 'idle', list: [] },    // recent output on this server
     video: { file: null, status: 'empty', durationMs: null, error: '', url: null },
     dub: null,            // { id, record, upload: {status, loaded, total, error}, poll }
     session: null,
@@ -94,40 +102,16 @@ function send(url, formData, onProgress) {
 
 /* ================================================================ settings */
 
-function settingsText() {
-    const sheet = $('sheet-name').value.trim();
-    return `${$('fps').value} fps, ${sheet ? `worksheet "${sheet}"` : 'first worksheet'}`;
-}
-$('settings-toggle').addEventListener('click', () => {
-    const open = $('settings').hidden;
-    $('settings').hidden = !open;
-    $('settings-toggle').setAttribute('aria-expanded', String(open));
-    $('settings-toggle').textContent = open ? 'Done' : 'Change';
-});
-$('format-toggle').addEventListener('click', () => {
-    const open = $('format-help').hidden;
-    $('format-help').hidden = !open;
-    $('format-toggle').setAttribute('aria-expanded', String(open));
-});
-let sheetTimer;
-$('fps').addEventListener('change', () => { $('settings-summary').textContent = settingsText(); recheckScript(); });
-$('sheet-name').addEventListener('input', () => {
-    $('settings-summary').textContent = settingsText();
-    clearTimeout(sheetTimer);
-    sheetTimer = setTimeout(recheckScript, 450);
-});
 function settingsForm(form) {
-    form.append('fps', $('fps').value);
-    form.append('sheet', $('sheet-name').value);
+    form.append('fps', String(state.fps));
+    form.append('sheet', '');       // the first worksheet
     return form;
 }
 
-
-/* ================================================================ script */
+/* ================================================================ script (optional, for an AD zip) */
 
 function recheckScript() {
-    if (state.script.file) checkScript(state.script.file);
-    // An AD Tool V2 run carries its own frame rate and timings, so the settings never apply to it.
+    if (state.script.file) selectScript(state.script.file);
 }
 
 async function checkScript(file) {
@@ -136,6 +120,7 @@ async function checkScript(file) {
     render();
     const form = settingsForm(new FormData());
     form.append('script', file);
+    form.append('source', 'audio');     // reads the AD tool's script and AD version 2's workbook
     let result = { status: 'error', summary: null, error: '' };
     try {
         const response = await fetch('/check-script', { method: 'POST', body: form });
@@ -151,10 +136,10 @@ async function checkScript(file) {
 }
 
 function selectScript(file) {
-    if (!file) return;
+    if (!file || scriptIncluded()) return;
     $('form-error').hidden = true;
     let problem = '';
-    if (extOf(file.name) !== '.xlsx') problem = 'This is not an .xlsx workbook. Save the script from Excel as .xlsx.';
+    if (!['.xlsx', '.csv'].includes(extOf(file.name))) problem = 'Use the script as an Excel workbook (.xlsx) or a .csv file.';
     else if (file.size > LIMITS.script) problem = `The script is ${sizeText(file.size)}; the limit is 20 MB.`;
     if (problem) {
         state.script.check++;
@@ -165,165 +150,296 @@ function selectScript(file) {
     checkScript(file);
 }
 
-/* ================================================================ source and AD Tool V2 run */
+/** A Dubbing Tool run (zip or on the server) brings its own script, frame rate and timings. */
+const scriptIncluded = () => state.audio.kind === 'dub';
 
-function setSource(source) {
-    state.source = source;
-    document.querySelectorAll('[data-source]').forEach(btn =>
-        btn.setAttribute('aria-checked', String(btn.dataset.source === source)));
-    $('script-slot').hidden = source !== 'generate';
-    $('run-slot').hidden = source !== 'v2';
-    // Frame rate and worksheet only matter for a script dubbed here; a run's report has its own.
-    document.querySelector('.options-summary').hidden = source !== 'generate';
-    if (source !== 'generate') $('settings').hidden = true;
+/* ================================================================ audio: a ZIP, or a recent output on this server */
+
+/**
+ * The file names and unpacked sizes in a ZIP, read from its central directory at the end of the file,
+ * so the right button can be checked before anything is uploaded. ZIP64 is read too.
+ */
+async function zipEntries(file) {
+    const tailSize = Math.min(file.size, 22 + 65535 + 20);
+    const tail = new DataView(await file.slice(file.size - tailSize).arrayBuffer());
+    let end = -1;
+    for (let i = tail.byteLength - 22; i >= 0; i--) {
+        if (tail.getUint32(i, true) === 0x06054b50) { end = i; break; }
+    }
+    if (end < 0) throw new Error('not a zip');
+    let count = tail.getUint16(end + 10, true);
+    let size = tail.getUint32(end + 12, true);
+    let offset = tail.getUint32(end + 16, true);
+    if (offset === 0xffffffff || size === 0xffffffff || count === 0xffff) {
+        const locator = end - 20;
+        if (locator < 0 || tail.getUint32(locator, true) !== 0x07064b50) throw new Error('not a zip');
+        const at = Number(tail.getBigUint64(locator + 8, true));
+        const z64 = new DataView(await file.slice(at, at + 56).arrayBuffer());
+        count = Number(z64.getBigUint64(32, true));
+        size = Number(z64.getBigUint64(40, true));
+        offset = Number(z64.getBigUint64(48, true));
+    }
+    if (offset + size > file.size) throw new Error('not a zip');
+    const dir = new DataView(await file.slice(offset, offset + size).arrayBuffer());
+    const decoder = new TextDecoder();
+    const entries = [];
+    for (let p = 0, n = 0; n < count && p + 46 <= dir.byteLength; n++) {
+        if (dir.getUint32(p, true) !== 0x02014b50) throw new Error('not a zip');
+        const nameLength = dir.getUint16(p + 28, true);
+        entries.push({ name: decoder.decode(new Uint8Array(dir.buffer, p + 46, nameLength)), size: dir.getUint32(p + 24, true) });
+        p += 46 + nameLength + dir.getUint16(p + 30, true) + dir.getUint16(p + 32, true);
+    }
+    return entries;
+}
+
+const baseName = name => name.split('/').pop();
+const AD_TRACK = /(?:^|[_\- ])(main|overlap[_\- ]?(\d+))$/i;
+
+function isAudioMember(name) {
+    const base = baseName(name);
+    return !name.endsWith('/') && !name.startsWith('__MACOSX/') && !base.startsWith('.') && AUDIO_EXT.includes(extOf(base));
+}
+
+/** As the server's zip_kind(): "dub", "ad", "audio" or "". */
+function zipKind(names) {
+    if (names.some(n => baseName(n) === 'processing_report.csv' || ['pass1', 'pass2', 'lines'].includes(n.split('/')[0]))) return 'dub';
+    const audio = names.filter(isAudioMember);
+    if (audio.some(n => AD_TRACK.test(baseName(n).replace(/\.[^.]+$/, '')))) return 'ad';
+    return audio.length ? 'audio' : '';
+}
+
+/** The AD ZIP's audio files in lane order: the main track, overlap tracks by number, then the rest. */
+function adTracks(entries) {
+    const key = (entry, i) => {
+        const match = AD_TRACK.exec(baseName(entry.name).replace(/\.[^.]+$/, ''));
+        if (!match) return [2, 0, i];
+        return match[1].toLowerCase() === 'main' ? [0, 0, i] : [1, Number(match[2]), i];
+    };
+    return entries.filter(e => isAudioMember(e.name))
+        .map((entry, i) => ({ entry, k: key(entry, i) }))
+        .sort((a, b) => a.k[0] - b.k[0] || a.k[1] - b.k[1] || a.k[2] - b.k[2])
+        .map(x => ({ name: baseName(x.entry.name), size: x.entry.size }));
+}
+
+const WRONG_ZIP = {
+    ad: 'This is a Dubbing Tool ZIP, not an AD tool ZIP. Use Upload Dubbing zip instead.',
+    dub: 'This is an AD tool ZIP (main and overlap tracks), not a Dubbing Tool ZIP. Use Upload AD zip instead.',
+};
+const KIND_NAMES = { ad: 'AD', dub: 'Dubbing' };
+function kindTag(kind) {
+    const tag = el('span', { className: 'kind-tag' }, KIND_NAMES[kind]);
+    tag.dataset.kind = kind;
+    return tag;
+}
+
+/** Start a new choice of audio; answers to an earlier one are ignored. */
+function beginAudio(fields) {
+    const a = state.audio;
+    if (a.xhr) a.xhr.abort();
+    Object.assign(a, { kind: null, from: null, file: null, name: '', meta: '', status: 'checking', error: '', tracks: [],
+                       runId: null, details: null, episode: null, loaded: 0, phase: 'reading', xhr: null }, fields);
     $('form-error').hidden = true;
-    if (source === 'v2' && state.runs.status !== 'loading') loadRuns();
+    state.recent.open = false;
+    render();
+    return ++a.check;
+}
+
+function failAudio(check, error) {
+    if (check !== state.audio.check) return;
+    Object.assign(state.audio, { status: 'error', error });
     render();
 }
-document.querySelectorAll('[data-source]').forEach(btn =>
-    btn.addEventListener('click', () => setSource(btn.dataset.source)));
+
+function acceptRun(check, details) {
+    if (check !== state.audio.check) return;
+    Object.assign(state.audio, { status: 'ok', runId: details.id, details, episode: details.episodes[0].episode, xhr: null });
+    render();
+}
+
+/** A ZIP from one of the two buttons: checked here first, so a ZIP in the wrong button never uploads. */
+async function selectZip(kind, file) {
+    if (!file) return;
+    const check = beginAudio({ kind, from: 'upload', file, name: file.name, meta: sizeText(file.size) });
+    const tool = kind === 'ad' ? 'the AD tool' : 'the Dubbing Tool';
+    if (extOf(file.name) !== '.zip') return failAudio(check, `This is not a ZIP. Choose the .zip that ${tool} delivered.`);
+    if (file.size === 0) return failAudio(check, 'This file is empty.');
+    if (file.size > LIMITS.zip) return failAudio(check, `${sizeText(file.size)}; the limit is ${LIMITS.zip / MB} MB.`);
+    let entries;
+    try {
+        entries = await zipEntries(file);
+    } catch (_) {
+        return failAudio(check, `This file is not a ZIP that can be opened. Upload the ZIP ${tool} delivered, as it was downloaded.`);
+    }
+    if (check !== state.audio.check) return;
+    const found = zipKind(entries.map(e => e.name));
+
+    if (kind === 'ad') {
+        if (found === 'dub') return failAudio(check, WRONG_ZIP.ad);
+        if (!found) return failAudio(check, 'There are no audio files in this ZIP. Upload the ZIP the AD tool delivered: it holds a main track and overlap tracks (.wav).');
+        const tracks = adTracks(entries);
+        if (tracks.length > MAX_TRACKS) return failAudio(check, `This ZIP holds ${tracks.length} audio files; at most ${MAX_TRACKS} can be reviewed together.`);
+        Object.assign(state.audio, { status: 'ok', tracks });
+        render();
+        return;
+    }
+
+    if (found === 'ad') return failAudio(check, WRONG_ZIP.dub);
+    if (!entries.some(e => baseName(e.name) === 'processing_report.csv')) {
+        return failAudio(check, "This doesn't look like a Dubbing Tool ZIP: it has no processing_report.csv. Upload the ZIP the Dubbing Tool delivered.");
+    }
+    // The episodes are listed in the ZIP's report, so the server reads it now.
+    state.audio.phase = 'uploading';
+    render();
+    const form = new FormData();
+    form.append('dub', file);
+    const job = send('/v2-runs', form, loaded => {
+        if (check !== state.audio.check) return;
+        state.audio.loaded = loaded;
+        renderAudioSlot();
+    });
+    state.audio.xhr = job.xhr;
+    try {
+        acceptRun(check, await job.promise);
+    } catch (error) {
+        if (!error.aborted) failAudio(check, error.message);
+    }
+}
+
+/** A recent output on this server: nothing to upload. */
+async function selectRecent(run) {
+    const check = beginAudio({ kind: run.kind, from: 'server', name: run.name, meta: `On this server, ${dateText(run.finished)}` });
+    const url = run.kind === 'dub' ? `/v2-runs/${run.id}` : `/ad-runs/${run.id}`;
+    try {
+        const response = await fetch(url, { cache: 'no-store' });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) return failAudio(check, body.error || `The server could not read this output (HTTP ${response.status}).`);
+        if (run.kind === 'dub') return acceptRun(check, body);
+        if (check !== state.audio.check) return;
+        Object.assign(state.audio, { status: 'ok', runId: run.id, tracks: body.tracks });
+        render();
+    } catch (_) {
+        failAudio(check, 'The server is not responding. Check the app is running, then try again.');
+    }
+}
+
+function clearAudio() {
+    const a = state.audio;
+    if (a.xhr) a.xhr.abort();
+    Object.assign(a, { kind: null, from: null, file: null, name: '', meta: '', status: 'empty', error: '', tracks: [],
+                       runId: null, details: null, episode: null, loaded: 0, phase: '', xhr: null, check: a.check + 1 });
+    render();
+}
+
+function runSummary(a = state.audio) {
+    if (a.kind !== 'dub' || a.status !== 'ok') return null;
+    return a.details.episodes.find(e => e.episode === a.episode) || null;
+}
 
 function dateText(seconds) {
     if (!seconds) return '';
     return new Date(seconds * 1000).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
 
-async function loadRuns() {
-    state.runs.status = 'loading';
-    renderRunList();
-    try {
-        const response = await fetch('/v2-runs', { cache: 'no-store' });
-        const body = await response.json();
-        if (!response.ok) throw new Error(body.error);
-        state.runs = { status: 'ok', list: body.runs };
-    } catch (_) {
-        state.runs = { status: 'error', list: [] };
+async function toggleRecent() {
+    const recent = state.recent;
+    recent.open = !recent.open;
+    if (recent.open) {
+        recent.status = 'loading';     // read every time: outputs finish and expire all day
+        renderRecent();
+        try {
+            const response = await fetch('/recent', { cache: 'no-store' });
+            const body = await response.json();
+            if (!response.ok) throw new Error(body.error);
+            Object.assign(recent, { status: 'ok', list: body.runs });
+        } catch (_) {
+            Object.assign(recent, { status: 'error', list: [] });
+        }
     }
-    renderRunList();
+    renderRecent();
 }
 
-function renderRunList() {
-    const { status, list } = state.runs;
+function renderRecent() {
+    const { open, status, list } = state.recent;
+    $('recent-toggle').setAttribute('aria-expanded', String(open));
+    $('recent-list').hidden = !open;
+    if (!open) return;
     if (status !== 'ok' || !list.length) {
-        const text = status === 'loading' ? 'Looking for finished runs…'
-            : status === 'error' ? "Couldn't list the runs on this server. Upload the ZIP instead."
-            : 'No finished AD Tool V2 runs on this server yet. Upload a ZIP instead.';
-        $('run-list').replaceChildren(el('li', { className: 'run-empty' }, text));
+        const text = status === 'loading' ? 'Looking on the server…'
+            : status === 'error' ? "Couldn't read the server's recent output."
+            : 'Nothing on the server from the last 15 hours. Upload a ZIP instead.';
+        $('recent-list').replaceChildren(el('li', { className: 'run-empty' }, text));
         return;
     }
-    $('run-list').replaceChildren(...list.map(run => {
-        const episodes = run.episodes.length === 1 ? `Episode ${run.episodes[0]}` : `${run.episodes.length} episodes`;
-        const meta = `${episodes}, ${dateText(run.finished)}`;
-        const button = el('button', { type: 'button', className: 'run-item', title: `${run.name}: ${plural(run.rows || 0, 'line')}, ${run.fps} fps` },
-            el('b', {}, run.name), el('span', {}, meta));
-        button.addEventListener('click', () => {
-            Object.assign(state.run, { name: run.name, meta });
-            readRun(run.id);
-        });
+    $('recent-list').replaceChildren(...list.map(run => {
+        const what = run.kind === 'ad' ? plural(run.tracks, 'track')
+            : run.episodes.length === 1 ? `Episode ${run.episodes[0]}` : `${run.episodes.length} episodes`;
+        const button = el('button', { type: 'button', className: 'run-item' },
+            kindTag(run.kind),
+            el('b', {}, run.name), el('span', {}, `${what}, ${dateText(run.finished)}`));
+        button.addEventListener('click', () => selectRecent(run));
         return el('li', {}, button);
     }));
 }
 
-/** Read a run's episodes from the server (a run on this server, or a ZIP uploaded before). */
-async function readRun(id) {
-    const run = state.run;
-    if (run.xhr) { run.xhr.abort(); run.xhr = null; }   // a ZIP still uploading is replaced
-    const check = ++run.check;
-    Object.assign(run, { id, status: 'checking', details: null, error: '' });
-    render();
-    let result;
-    try {
-        const response = await fetch(`/v2-runs/${id}`, { cache: 'no-store' });
-        const body = await response.json().catch(() => ({}));
-        result = response.ok ? { details: body } : { error: body.error || `The server could not read this run (HTTP ${response.status}).` };
-    } catch (_) {
-        result = { error: 'The server is not responding. Check the app is running, then try again.' };
-    }
-    if (check !== run.check) return;
-    setRunResult(result);
-}
+function renderAudioSlot() {
+    const a = state.audio;
+    const slot = $('audio-slot');
+    const uploading = a.status === 'checking' && a.phase === 'uploading';
+    slot.dataset.state = a.status;
+    slot.classList.toggle('is-busy', uploading);
+    $('audio-name').textContent = a.name;
+    $('audio-size').textContent = a.meta;
+    $('audio-tag').textContent = a.kind ? KIND_NAMES[a.kind] : '';
+    $('audio-tag').dataset.kind = a.kind || '';
+    $('audio-progress').style.width = uploading ? `${(100 * a.loaded / a.file.size).toFixed(1)}%` : '0';
 
-function setRunResult({ details, error }) {
-    const run = state.run;
-    if (details) {
-        const keep = details.episodes.some(e => e.episode === run.episode);
-        Object.assign(run, { status: 'ok', details, error: '', episode: keep ? run.episode : details.episodes[0].episode });
-    } else {
-        Object.assign(run, { status: 'error', details: null, error });
-    }
-    render();
-}
-
-function uploadRun(file) {
-    if (!file) return;
-    $('form-error').hidden = true;
-    const run = state.run;
-    if (run.xhr) run.xhr.abort();
-    const check = ++run.check;
-    Object.assign(run, { id: null, name: file.name, meta: sizeText(file.size), details: null, error: '' });
-    if (extOf(file.name) !== '.zip') {
-        Object.assign(run, { status: 'error', error: 'This is not a ZIP. Upload the ZIP that AD Tool V2 delivered.' });
-        render();
-        return;
-    }
-    if (file.size > LIMITS.run) {
-        Object.assign(run, { status: 'error', error: `The ZIP is ${sizeText(file.size)}; the limit is 500 MB.` });
-        render();
-        return;
-    }
-    run.status = 'checking';
-    render();
-    const form = new FormData();
-    form.append('dub', file);
-    const job = send('/v2-runs', form, (loaded, total) => {
-        if (check === run.check) $('run-progress').style.width = `${Math.round(loaded / total * 100)}%`;
-    });
-    run.xhr = job.xhr;
-    job.promise.then(details => {
-        if (check !== run.check) return;
-        run.xhr = null;
-        run.id = details.id;
-        setRunResult({ details });
-    }, error => {
-        if (check !== run.check || error.aborted) return;
-        run.xhr = null;
-        setRunResult({ error: error.message });
-    });
-}
-
-function runSummary() {
-    const run = state.run;
-    if (run.status !== 'ok') return null;
-    return run.details.episodes.find(e => e.episode === run.episode) || null;
-}
-
-function renderRunSlot() {
-    const run = state.run;
-    $('run-progress').style.width = run.status === 'checking' && !run.id ? $('run-progress').style.width : '0';
     let body = [];
-    if (run.status === 'checking') body = [el('p', { className: 'checking' }, run.id ? 'Reading the run…' : 'Uploading and reading the ZIP…')];
-    else if (run.status === 'error') body = errorBody("This run can't be used", run.error);
-    else if (run.status === 'ok') {
+    if (a.status === 'checking') {
+        body = [el('p', { className: 'checking' }, uploading
+            ? `Uploading and reading the run: ${sizeText(a.loaded)} of ${sizeText(a.file.size)}`
+            : a.from === 'server' ? 'Reading it on the server…' : 'Reading the ZIP…')];
+    } else if (a.status === 'error') {
+        body = errorBody(a.from === 'server' ? "This output can't be used" : "This ZIP can't be used", a.error);
+    } else if (a.status === 'ok' && a.kind === 'ad') {
+        body = [el('ul', { className: 'track-list' }, ...a.tracks.map(t => el('li', {},
+                    el('b', { title: t.name }, t.name), el('span', {}, sizeText(t.size))))),
+                el('p', { className: 'sub' }, `${plural(a.tracks.length, 'track')}, each in its own lane.`)];
+    } else if (a.status === 'ok') {
         const s = runSummary();
-        const episodes = run.details.episodes;
+        const episodes = a.details.episodes;
         if (episodes.length > 1) {
-            const select = el('select', { id: 'run-episode' }, ...episodes.map(e =>
-                el('option', { value: e.episode, selected: e.episode === run.episode }, `Episode ${e.episode} (${plural(e.lines, 'line')})`)));
-            select.addEventListener('change', () => { run.episode = select.value; render(); });
+            const select = el('select', { id: 'audio-episode' }, ...episodes.map(e =>
+                el('option', { value: e.episode, selected: e.episode === a.episode }, `Episode ${e.episode} (${plural(e.lines, 'line')})`)));
+            select.addEventListener('change', () => { a.episode = select.value; render(); });
             body.push(el('label', { className: 'field' }, el('span', {}, `Episode (${episodes.length} in this run)`), select));
         } else {
             body.push(el('p', { className: 'headline' }, `Episode ${s.episode}`));
         }
-        body.push(el('p', { className: 'sub' }, `${plural(s.lines, 'line')}, ${plural(s.characters.length, 'character')}, ${run.details.fps} fps`),
+        body.push(el('p', { className: 'sub' }, `${plural(s.lines, 'line')}, ${plural(s.characters.length, 'character')}, ${a.details.fps} fps`),
                   el('p', { className: 'sub tc' }, `${s.first_start_tcr} to ${s.last_end_tcr}`));
     }
-    const slot = $('run-slot');
-    slot.dataset.state = run.status;
-    slot.classList.toggle('is-busy', run.status === 'checking');
-    $('run-name').textContent = run.name;
-    $('run-size').textContent = run.meta;
-    $('run-body').replaceChildren(...body);
+    $('audio-body').replaceChildren(...body);
 }
+
+['ad', 'dub'].forEach(kind => {
+    const input = $(`zip-${kind}-input`);
+    input.addEventListener('change', () => { selectZip(kind, input.files[0]); input.value = ''; });
+    const button = document.querySelector(`[data-zip-kind="${kind}"]`);
+    ['dragenter', 'dragover'].forEach(type => button.addEventListener(type, event => {
+        event.preventDefault();
+        event.stopPropagation();
+        button.classList.add('is-dragover');
+    }));
+    ['dragleave', 'drop'].forEach(type => button.addEventListener(type, event => {
+        event.preventDefault();
+        event.stopPropagation();
+        button.classList.remove('is-dragover');
+    }));
+    button.addEventListener('drop', event => {
+        if (event.dataTransfer.files.length) selectZip(kind, event.dataTransfer.files[0]);
+    });
+});
+$('recent-toggle').addEventListener('click', toggleRecent);
 
 /* ================================================================ video */
 
@@ -362,15 +478,11 @@ function selectVideo(file) {
     render();
 }
 
-/* ================================================================ slots: replace, clear, drop */
+/* ================================================================ slots: clear, drop */
 
 function clearSlot(kind) {
-    if (kind === 'run') {
-        if (state.run.xhr) state.run.xhr.abort();
-        Object.assign(state.run, { status: 'empty', id: null, name: '', meta: '', details: null, episode: null,
-                                   error: '', check: state.run.check + 1, xhr: null });
-        if (state.source === 'v2') loadRuns();  // runs finished since the list was read
-    } else if (kind === 'script') {
+    if (kind === 'audio') return clearAudio();
+    if (kind === 'script') {
         state.script.check++;
         Object.assign(state.script, { file: null, status: 'empty', summary: null, error: '' });
     } else {
@@ -380,13 +492,14 @@ function clearSlot(kind) {
     render();
 }
 
-const select = { script: selectScript, video: selectVideo, run: uploadRun };
-['script', 'video', 'run'].forEach(kind => {
-    const input = $(`${kind}-input`);
+const select = { script: files => selectScript(files[0]), video: files => selectVideo(files[0]) };
+['script', 'video'].forEach(kind => {
     const slot = $(`${kind}-slot`);
-    input.addEventListener('change', () => { select[kind](input.files[0]); input.value = ''; });
+    const input = $(`${kind}-input`);
+    input.addEventListener('change', () => { select[kind](input.files); input.value = ''; });
     ['dragenter', 'dragover'].forEach(type => slot.addEventListener(type, event => {
         event.preventDefault();
+        if (kind === 'script' && scriptIncluded()) return;
         slot.classList.add('is-dragover');
     }));
     slot.addEventListener('dragleave', event => {
@@ -395,13 +508,9 @@ const select = { script: selectScript, video: selectVideo, run: uploadRun };
     slot.addEventListener('drop', event => {
         event.preventDefault();
         slot.classList.remove('is-dragover');
-        if (event.dataTransfer.files.length) select[kind](event.dataTransfer.files[0]);
+        if (event.dataTransfer.files.length) select[kind](event.dataTransfer.files);   // a drop replaces
     });
 });
-document.querySelectorAll('[data-replace]').forEach(btn => btn.addEventListener('click', () => {
-    if (btn.dataset.replace === 'run') clearSlot('run');   // back to the list of runs
-    else $(`${btn.dataset.replace}-input`).click();
-}));
 document.querySelectorAll('[data-clear]').forEach(btn =>
     btn.addEventListener('click', () => clearSlot(btn.dataset.clear)));
 window.addEventListener('dragover', event => event.preventDefault());
@@ -437,7 +546,8 @@ function writeFitNote(note, summary, videoMs) {
     if (summary.last_end_ms > videoMs + ALIGN_TOLERANCE_MS) {
         note.className = 'fit-note warn';
         note.append('The last line ends at ', el('b', {}, summary.last_end_tcr), ', after the video ends at ',
-            el('b', {}, clockText(videoMs)), `. Check this is the video for episode ${summary.episode}.`);
+            el('b', {}, clockText(videoMs)), summary.kind === 'ad' ? '. Check this is the right video.'
+                : `. Check this is the video for episode ${summary.episode}.`);
         return 'warn';
     }
     note.className = 'fit-note ok';
@@ -466,49 +576,68 @@ function renderSlot(kind, slotState, body) {
     $(`${kind}-body`).replaceChildren(...body);
 }
 
-function render() {
-    const { script, video } = state;
-    const fromRun = state.source === 'v2';
-
+function renderScriptSlot() {
+    const { script, audio } = state;
+    if (scriptIncluded()) {
+        // The slot stays where it is, filled in for the reviewer: nothing to add.
+        $('script-slot').dataset.state = 'included';
+        $('script-name').textContent = 'Script';
+        $('script-size').textContent = audio.from === 'server' ? 'Comes with the Dubbing Tool run' : 'Inside the Dubbing zip';
+        $('script-body').replaceChildren(el('p', { className: 'sub' },
+            "The Dubbing Tool's script, frame rate and timings come with the run. Nothing to add here."));
+        return;
+    }
     let body = [];
     if (script.status === 'checking') body = [el('p', { className: 'checking' }, 'Checking the script…')];
+    else if (script.status === 'error') body = errorBody("This script can't be used", script.error);
     else if (script.status === 'ok') {
         const s = script.summary;
-        body = [el('p', { className: 'headline' }, `Episode ${s.episode}`),
-                el('p', { className: 'sub' }, `${plural(s.lines, 'line')}, ${plural(s.characters.length, 'character')}`),
-                el('p', { className: 'sub tc' }, `${s.first_start_tcr} to ${s.last_end_tcr}`)];
-    } else if (script.status === 'error') body = errorBody("This script can't be used", script.error);
+        const fps = el('select', { id: 'script-fps' }, ...FRAME_RATES.map(rate =>
+            el('option', { value: rate, selected: rate === state.fps }, `${rate} fps`)));
+        fps.addEventListener('change', () => { state.fps = Number(fps.value); recheckScript(); });
+        body = [el('p', { className: 'headline' }, s.kind === 'ad' ? 'AD script' : `Episode ${s.episode}`),
+                el('p', { className: 'sub' }, `${plural(s.lines, 'line')}, `, el('span', { className: 'tc' }, `${s.first_start_tcr} to ${s.last_end_tcr}`)),
+                el('label', { className: 'fps-field' }, el('span', {}, 'Timecodes at'), fps)];
+    }
     renderSlot('script', script.status, body);
-    renderRunSlot();
-    // What the episode's dub comes from: the script (generate) or the chosen run's episode.
-    const dub = fromRun ? { status: state.run.status, summary: runSummary() } : script;
-    const noun = fromRun ? 'run' : 'script';
+}
 
-    body = [];
+function render() {
+    const { script, video, audio } = state;
+    renderAudioSlot();
+    renderRecent();
+    renderScriptSlot();
+    const included = scriptIncluded();
+
+    // The strip shows the lines against the video: the run's episode, or an AD zip's script.
+    const summary = audio.kind === 'dub' ? runSummary() : (script.status === 'ok' ? script.summary : null);
+    let body = [];
     if (video.status === 'checking') body = [el('p', { className: 'checking' }, 'Reading the video…')];
     else if (video.status === 'ok') body = [el('p', { className: 'headline tc' }, clockText(video.durationMs)), el('p', { className: 'sub' }, 'Video length')];
     else if (video.status === 'error') body = errorBody("This video can't be used", video.error);
     let videoState = video.status;
-
-    $('upload-fit').hidden = dub.status !== 'ok';
-    if (dub.status === 'ok') {
+    $('upload-fit').hidden = !summary;
+    if (summary) {
         const videoMs = video.status === 'ok' ? video.durationMs : NaN;
-        drawStrip($('upload-strip'), dub.summary, videoMs);
-        if (writeFitNote($('upload-fit-note'), dub.summary, videoMs) === 'warn') videoState = 'warn';
+        drawStrip($('upload-strip'), summary, videoMs);
+        if (writeFitNote($('upload-fit-note'), summary, videoMs) === 'warn') videoState = 'warn';
     }
     renderSlot('video', videoState, body);
 
-    const ready = dub.status === 'ok' && video.status === 'ok';
-    $('load-btn').disabled = !ready;
+    const scriptReady = included || script.status === 'empty' || script.status === 'ok';
+    $('load-btn').disabled = !(audio.status === 'ok' && video.status === 'ok' && scriptReady);
     let label;
-    if (dub.status === 'checking') label = fromRun ? 'Reading the run…' : 'Checking the script…';
-    else if (dub.status === 'error') label = fromRun ? 'Choose a run that can be used' : 'Fix the script to continue';
+    if (audio.status === 'checking') label = audio.phase === 'uploading' ? 'Uploading the Dubbing zip…' : 'Reading the audio…';
+    else if (audio.status === 'error') label = 'Choose audio that can be used';
+    else if (!included && script.status === 'checking') label = 'Checking the script…';
+    else if (!included && script.status === 'error') label = 'Fix or remove the script to continue';
     else if (video.status === 'error') label = 'Add a playable video to continue';
-    else if (dub.status === 'empty' && video.status === 'empty') label = fromRun ? 'Choose a run and add the video to continue' : 'Add the script and video to continue';
-    else if (dub.status === 'empty') label = fromRun ? 'Choose a run to continue' : `Add the ${noun} to continue`;
+    else if (audio.status === 'empty' && video.status === 'empty') label = 'Add the audio and the video to continue';
+    else if (audio.status === 'empty') label = 'Add the audio to continue';
     else if (video.status === 'empty') label = 'Add the video to continue';
     else if (video.status === 'checking') label = 'Reading the video…';
-    else label = `${fromRun ? 'Review' : 'Dub'} episode ${dub.summary.episode} (${plural(dub.summary.lines, 'line')})`;
+    else if (audio.kind === 'dub') label = `Review episode ${summary.episode} (${plural(summary.lines, 'line')})`;
+    else label = `Review ${plural(audio.tracks.length, 'AD track')}${script.status === 'ok' ? ` with ${plural(script.summary.lines, 'script line')}` : ''}`;
     $('load-label').textContent = label;
 }
 
@@ -529,12 +658,22 @@ $('upload-form').addEventListener('submit', async event => {
     $('load-btn').disabled = true;
     $('load-label').textContent = 'Starting…';
     const form = settingsForm(new FormData());
-    if (state.source === 'v2') {
+    const a = state.audio;
+    let adZip = null;
+    if (a.kind === 'dub') {                 // a Dubbing Tool run: uploaded already, or on the server
         form.append('source', 'v2');
-        form.append('run', state.run.id);
-        form.append('episode', state.run.episode);
-    } else {
-        form.append('script', state.script.file);
+        form.append('run', a.runId);
+        form.append('episode', a.episode);
+    } else {                                // AD tracks: the ZIP uploads next, or is on the server
+        form.append('source', 'audio');
+        if (a.from === 'server') {
+            form.append('ad_run', a.runId);
+        } else {
+            adZip = a.file;
+            form.append('zip_name', adZip.name);
+            form.append('zip_size', String(adZip.size));
+        }
+        if (state.script.status === 'ok') form.append('script', state.script.file);
     }
     let record;
     try {
@@ -548,23 +687,59 @@ $('upload-form').addEventListener('submit', async event => {
         render();
         return;
     }
-    startDubView(record, state.video.file);
+    startDubView(record, state.video.file, adZip);
 });
 
-function startDubView(record, videoFile) {
+function startDubView(record, videoFile, adZip = null) {
     stopPolling();
-    state.dub = { id: record.session_id, record, upload: { status: 'idle', loaded: 0, total: 0, error: '' }, poll: 0, xhr: null };
+    state.dub = { id: record.session_id, record, upload: { status: 'idle', loaded: 0, total: 0, error: '' }, poll: 0, xhr: null,
+                  audio: { status: 'idle', file: adZip, loaded: 0, error: '' }, audioXhr: null };
     try { sessionStorage.setItem('qc-session', record.session_id); } catch (_) { /* optional */ }
     const fromRun = record.source === 'v2';
-    $('dub-title').textContent = `${fromRun ? 'Preparing' : 'Dubbing'} episode ${record.summary.episode}`;
-    $('dub-heading').textContent = fromRun ? 'Building tracks from AD Tool V2 audio' : 'Dubbing with ElevenLabs';
-    $('dub-retry').textContent = fromRun ? 'Try again' : 'Retry from this line';
+    const uploaded = record.source === 'audio';
+    $('dub-title').textContent = uploaded ? `Preparing ${record.title}`
+        : `${fromRun ? 'Preparing' : 'Dubbing'} episode ${record.summary.episode}`;
+    $('dub-heading').textContent = uploaded ? 'Uploading and unpacking the AD zip'
+        : fromRun ? 'Building tracks from AD Tool V2 audio' : 'Dubbing with ElevenLabs';
+    $('dub-retry').textContent = fromRun || uploaded ? 'Try again' : 'Retry from this line';
     showView('dub');
     if (record.video) state.dub.upload.status = 'done';
     else if (videoFile) uploadVideo(videoFile);
     else state.dub.upload = { status: 'error', loaded: 0, total: 0,
         error: 'The page was reloaded before the video finished uploading. Choose the video again.' };
+    if (uploaded && record.status === 'uploading') {
+        if (adZip) uploadAudio();
+        else Object.assign(state.dub.audio, { status: 'error', error:
+            'The page was reloaded before the ZIP finished uploading. Cancel and upload it again.' });
+    }
     renderDub();
+    poll();
+}
+
+/** Send the AD zip; the server unpacks and converts it as soon as it has arrived. */
+async function uploadAudio() {
+    const dub = state.dub;
+    const a = dub.audio;
+    Object.assign(a, { status: 'running', error: '', loaded: 0 });
+    const form = new FormData();
+    form.append('zip', a.file);
+    const job = send(`/session/${dub.id}/audio`, form, loaded => {
+        a.loaded = loaded;
+        renderDub();
+    });
+    dub.audioXhr = job.xhr;
+    try {
+        dub.record = await job.promise;
+    } catch (error) {
+        if (state.dub !== dub || error.aborted) return;
+        Object.assign(a, { status: 'error', error: error.message });
+        renderDub();
+        return;
+    }
+    if (state.dub !== dub) return;
+    Object.assign(a, { status: 'done', loaded: a.file.size });
+    dub.audioXhr = null;
+    stopPolling();
     poll();
 }
 
@@ -607,6 +782,7 @@ async function poll() {
     renderDub();
     if (maybeOpenReview()) return;
     if (dub.record.status === 'dubbing') dub.poll = setTimeout(poll, POLL_MS);
+    // While the AD zip uploads, uploadAudio() polls again once it is in.
 }
 
 function maybeOpenReview() {
@@ -626,12 +802,40 @@ function setJob(id, jobState, fraction, count, note) {
     $(`${id}-note`).textContent = note;
 }
 
+function renderAudioJob() {
+    const dub = state.dub;
+    const r = dub.record;
+    const a = dub.audio;
+    const p = r.progress || { phase: 'extracting', done: 0, total: 0, current: '' };
+    if (r.status === 'uploading') {
+        const total = r.zip.size;
+        const fraction = total ? a.loaded / total : 0;
+        if (a.status === 'error') setJob('dub', 'error', fraction, '', a.error);
+        else setJob('dub', 'running', fraction, `${Math.round(fraction * 100)}%`,
+            `Uploading ${r.zip.name}: ${sizeText(a.loaded)} of ${sizeText(total)}`);
+    } else if (r.status === 'error') {
+        setJob('dub', 'error', 1, '', r.error || 'Reading the ZIP stopped.');
+    } else if (r.status === 'dubbed') {
+        const lines = r.audio.lines.length;
+        setJob('dub', 'ok', 1, '', `Done. ${plural(r.audio.tracks.length, 'track')} ready${lines ? `, ${plural(lines, 'script line')} placed` : ''}.`);
+    } else if (p.phase === 'measuring') {
+        setJob('dub', 'running', 1, `${p.total} of ${p.total}`, 'Reading the waveforms and finding each line…');
+    } else if (p.phase === 'converting') {
+        setJob('dub', 'running', p.done / Math.max(1, p.total), `${p.done} of ${p.total}`, p.current || 'Converting…');
+    } else {
+        setJob('dub', 'running', 0, '', 'Opening the ZIP…');
+    }
+    $('dub-actions').hidden = !(r.status === 'error' || (r.status === 'uploading' && a.status === 'error' && a.file));
+}
+
 function renderDub() {
     const dub = state.dub;
     if (!dub) return;
     const r = dub.record;
     const p = r.progress || { phase: 'dubbing', done: 0, total: r.summary.lines, current: '' };
-    if (r.status === 'error') {
+    if (r.source === 'audio') {
+        renderAudioJob();
+    } else if (r.status === 'error') {
         setJob('dub', 'error', p.done / p.total, `${p.done} of ${p.total}`, r.error || 'Dubbing stopped.');
     } else if (r.status === 'dubbed') {
         setJob('dub', 'ok', 1, `${p.total} of ${p.total}`, `Done. ${plural(r.audio.tracks.length, 'character track')} built.`);
@@ -641,7 +845,7 @@ function renderDub() {
         setJob('dub', 'running', p.done / p.total, `${p.done} of ${p.total}`,
             p.current ? `Line ${Math.min(p.done + 1, p.total)}: ${p.current}` : 'Starting…');
     }
-    $('dub-actions').hidden = r.status !== 'error';
+    if (r.source !== 'audio') $('dub-actions').hidden = r.status !== 'error';
 
     const u = dub.upload;
     if (u.status === 'done') setJob('video', 'ok', 1, '', 'Uploaded.');
@@ -657,6 +861,11 @@ function renderDub() {
 $('dub-retry').addEventListener('click', async () => {
     const dub = state.dub;
     if (!dub) return;
+    if (dub.record.source === 'audio' && dub.record.status === 'uploading') {
+        if (dub.audio.file) uploadAudio();    // sends the ZIP again
+        renderDub();
+        return;
+    }
     $('dub-retry').disabled = true;
     try {
         const response = await fetch(`/session/${dub.id}/retry`, { method: 'POST' });
@@ -687,6 +896,7 @@ $('video-again').addEventListener('change', () => {
 function backToUpload(message) {
     stopPolling();
     if (state.dub && state.dub.xhr) state.dub.xhr.abort();
+    if (state.dub && state.dub.audioXhr) state.dub.audioXhr.abort();
     state.dub = null;
     try { sessionStorage.removeItem('qc-session'); } catch (_) { /* optional */ }
     showView('upload');
@@ -715,6 +925,17 @@ function setStep(active) {
 
 function renderNotes(session) {
     const audio = session.audio;
+    if (session.source === 'audio') {
+        const names = session.files.map(f => f.label).join(', ');
+        const notes = [el('li', { className: 'note-ok' }, `${plural(audio.tracks.length, 'track')} from the AD zip: ${names}.`)];
+        notes.push(audio.lines.length
+            ? el('li', { className: 'note-ok' }, `${plural(audio.lines.length, 'script line')}, each shown on the track its audio is on.`)
+            : el('li', {}, 'No script was added, so there are no lines or subtitles. Add the script next time to see them.'));
+        notes.push(el('li', {}, 'AD tracks are for checking only: lines can\'t be edited, re-timed or exported here. Fix them in the AD tool.'));
+        for (const warning of audio.warnings) notes.push(el('li', { className: 'note-warn' }, warning));
+        $('import-notes').replaceChildren(...notes);
+        return;
+    }
     const from = session.source === 'v2' ? ` from AD Tool V2 (${session.run.name})` : ' with ElevenLabs';
     const notes = [el('li', { className: 'note-ok' }, `${plural(audio.lines.length, 'line')} dubbed${from}, on ${plural(audio.tracks.length, 'character track')}.`)];
     const fitted = audio.lines.filter(l => l.fit_speed !== 1).length;
@@ -728,6 +949,16 @@ function renderFacts(session) {
     const audio = session.audio;
     const edited = audio.lines.filter(l => l.edited).length;
     const fact = (value, label, cls = '') => el('li', { className: cls }, el('b', {}, String(value)), ` ${label}`);
+    if (session.source === 'audio') {
+        const silent = audio.lines.filter(l => l.silent).length;
+        $('episode-facts').replaceChildren(
+            fact(audio.tracks.length, audio.tracks.length === 1 ? 'track' : 'tracks'),
+            fact(clockText(audio.duration_ms), 'long'),
+            ...(audio.lines.length ? [fact(audio.lines.length, audio.lines.length === 1 ? 'line' : 'lines'), fact(s.fps, 'fps')] : []),
+            ...(audio.overrun_lines ? [fact(audio.overrun_lines, 'past TCR OUT', 'fact-warn')] : []),
+            ...(silent ? [fact(silent, silent === 1 ? 'line with no audio' : 'lines with no audio', 'fact-warn')] : []));
+        return;
+    }
     $('episode-facts').replaceChildren(
         fact(s.lines, s.lines === 1 ? 'line' : 'lines'),
         fact(s.characters.length, s.characters.length === 1 ? 'character' : 'characters'),
@@ -742,12 +973,17 @@ async function openReview(session) {
     const audio = session.audio;
     try { sessionStorage.setItem('qc-session', session.session_id); } catch (_) { /* optional */ }
 
-    $('episode-title').textContent = `Episode ${s.episode}`;
+    const uploaded = session.source === 'audio';
+    $('episode-title').textContent = uploaded ? session.title : `Episode ${s.episode}`;
     renderFacts(session);
     renderNotes(session);
-    $('file-meta').replaceChildren(
-        `${session.script.name} (${session.script.size})`, el('br'),
-        `${session.video.name} (${session.video.size})`);
+    const files = [...(session.script ? [`${session.script.name} (${session.script.size})`] : []),
+                   ...(uploaded ? [`${session.zip.name} (${session.zip.size_text})`] : []),
+                   `${session.video.name} (${session.video.size})`];
+    $('file-meta').replaceChildren(...files.flatMap((text, i) => i ? [el('br'), text] : [text]));
+    // AD tracks are for listening: no line editing, line speed or export.
+    $('export-btn').hidden = uploaded;
+    $('line-speed-box').hidden = uploaded;
 
     showView('review');
 
@@ -779,7 +1015,8 @@ async function openReview(session) {
             },
         });
         state.panel = new ScriptPanel($('panel-script'), {
-            lines: audio.lines, colours: colourFor,
+            lines: audio.lines, colours: colourFor, readOnly: uploaded,
+            emptyText: 'No script was added, so there are no lines to show. The lanes below show the audio.',
             handlers: {
                 seek: line => player.seek(Math.max(0, line.audio_start_ms / 1000 - 0.2)),
                 playLine: line => player.playRange(Math.max(0, line.audio_start_ms / 1000 - PREROLL), line.audio_end_ms / 1000 + POSTROLL),
@@ -1115,7 +1352,7 @@ document.addEventListener('keydown', event => {
         event.preventDefault();
         if (event.shiftKey) player.setSolo(i, !player.tracks[i].solo);
         else player.setMuted(i, !player.tracks[i].muted);
-    } else if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && !onSlider && state.panel) {
+    } else if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && !onSlider && state.panel && state.panel.lines.length) {
         event.preventDefault();
         showTab('script');
         const line = state.panel.step(event.key === 'ArrowUp' ? -1 : 1);
@@ -1157,9 +1394,11 @@ $('reset-btn').addEventListener('click', () => {
     closeReview();
     discardSession(id);
     state.session = null;
+    clearSlot('audio');
     clearSlot('script');
-    clearSlot('run');
     clearSlot('video');
+    $('export-btn').hidden = false;
+    $('line-speed-box').hidden = false;
     backToUpload();
 });
 

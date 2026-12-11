@@ -38,8 +38,10 @@ export function renderDialogue(text) {
 function seconds(ms) { return `${(ms / 1000).toFixed(1)} s`; }
 
 export class ScriptPanel {
-    constructor(root, { lines, colours, handlers }) {
+    constructor(root, { lines, colours, handlers, readOnly = false, emptyText = '' }) {
         this.root = root;
+        this.readOnly = readOnly;     // uploaded audio: lines can be played, not edited
+        this.emptyText = emptyText;
         this.colours = colours;
         this.handlers = handlers;
         this.items = new Map();       // row -> { li, line }
@@ -70,6 +72,7 @@ export class ScriptPanel {
             this.items.set(line.row, { li, line });
             this.list.append(li);
         }
+        if (!lines.length && this.emptyText) this.list.append(el('li', { className: 'lines-empty', textContent: this.emptyText }));
         this.speaking = new Set();
         if (this.selected != null) this._mark(this.selected, 'is-selected', true);
         if (this.editing != null && this.busy == null && this.items.has(this.editing)) this._openEditor(this.editing, this._draft);
@@ -93,6 +96,7 @@ export class ScriptPanel {
         if (line.line_speed && line.line_speed !== 1) badges.append(el('span', {
             className: `badge badge-speed${line.speed_set ? ' is-set' : ''}`, textContent: `${line.line_speed.toFixed(2)}x`,
             title: line.speed_set ? 'Speed set in review' : 'Fitted to its slot (TCR IN to TCR OUT) by FFmpeg' }));
+        if (line.silent) badges.append(el('span', { className: 'badge badge-silent', textContent: 'no audio', title: 'No sound in any track between TCR IN and TCR OUT' }));
         if (line.delay_ms) badges.append(el('span', { className: 'badge badge-late', textContent: `late ${seconds(line.delay_ms)}`, title: "Starts late because this character's previous line ran long" }));
 
         const main = el('button', { type: 'button', className: 'line-main', title: 'Jump to this line' },
@@ -105,7 +109,7 @@ export class ScriptPanel {
             this.select(line.row);
             this.handlers.seek(line);
         });
-        main.addEventListener('dblclick', () => this.edit(line.row));
+        if (!this.readOnly) main.addEventListener('dblclick', () => this.edit(line.row));
 
         const play = el('button', { type: 'button', className: 'line-btn play', title: 'Play this line (P)' }, icon('<path d="M8 5v14l11-7z"/>'));
         play.setAttribute('aria-label', `Play row ${line.row}`);
@@ -115,7 +119,7 @@ export class ScriptPanel {
         edit.setAttribute('aria-label', `Edit row ${line.row}`);
         edit.addEventListener('click', () => this.edit(line.row));
 
-        const li = el('li', { className: 'line' }, main, el('div', { className: 'line-tools' }, play, edit));
+        const li = el('li', { className: 'line' }, main, el('div', { className: 'line-tools' }, play, ...(this.readOnly ? [] : [edit])));
         li.dataset.row = line.row;
         li.style.setProperty('--c', colour);
         return li;
@@ -185,7 +189,7 @@ export class ScriptPanel {
     /* ---------------- editing ---------------- */
 
     edit(row = this.selected) {
-        if (row == null || this.busy != null) return;
+        if (row == null || this.busy != null || this.readOnly) return;
         if (this.editing != null && this.editing !== row) this._closeEditor();
         this.select(row);
         this._openEditor(row, null);

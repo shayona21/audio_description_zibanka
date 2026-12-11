@@ -8,13 +8,19 @@ parser, pass 2 fit, timing rule, exporter helpers) and does not change V1.
 (multitrack player), Block 4 (live script and subtitles), Block 5 (edit and regenerate a line),
 Block 6 (export).
 
-Flow: choose where the dub comes from and add the video, **Dub**, **Review** every character's
-track in sync with the picture, then **Export**. The dub comes from one of two sources:
+Flow: add the audio and the video, **Review** the audio in sync with the picture, then **Export**.
+The upload page has one card for the audio and, below it, the script and the video:
 
-- **Generate from the script**: upload the Excel; every line is dubbed with ElevenLabs and fitted to
-  its slot with FFmpeg, exactly as AD version 2 does.
-- **Use AD Tool V2 audio**: pick a finished AD Tool V2 run on this server (or upload the ZIP it
-  delivered) and the episode to review. No ElevenLabs request is made.
+- **Audio**: two coloured buttons, **Upload AD zip** (the AD tool's main and overlap tracks, each in
+  its own lane; checking only) and **Upload Dubbing zip** (a Dubbing Tool run, reviewed with
+  editing). Below them, **Or check the server for recent output** lists what either tool made on
+  this server in the last 15 hours, so nothing has to be downloaded and uploaded again.
+- **Script**: optional, for an AD zip (to see its lines). A Dubbing Tool run brings its own, and the
+  card says so.
+- **Video**: the episode picture.
+
+Generating a dub from a script here (ElevenLabs, as AD version 2 does) is no longer on the page:
+the Dubbing Tool does that. The code is still used to regenerate an edited line.
 
 ## Setup and launch (from the repository root)
 
@@ -33,20 +39,24 @@ Open http://127.0.0.1:5072. AD version 2 can keep running on 5071.
 
 | Input | Limit | Notes |
 | --- | --- | --- |
-| Script `.xlsx` (Generate) | 20 MB | Same format as AD version 2. Exactly one `EP NO`. Checked the moment it is chosen. |
-| AD Tool V2 run (Use AD Tool V2 audio) | 500 MB | A finished run listed from `v2/runtime`, or the ZIP AD Tool V2 delivered. Any number of episodes; pick one. |
+| AD zip | 1024 MB | The ZIP the AD tool delivered: `<name>_main.wav`, `<name>_overlap_1.wav`, ... (up to 8 audio files). |
+| Dubbing zip | 1024 MB | The ZIP the Dubbing Tool delivered (`processing_report.csv`, `pass1/lines/`, `pass2/lines/`, ...). Any number of episodes; pick one. |
+| Recent output on this server | - | Dubbing Tool runs from `v2/runtime` and AD tool ZIPs from the AD tool's `output/`, newest first (30 at most). |
+| Script (optional, with AD audio) | 20 MB | The AD tool's script (`.xlsx` or `.csv`) or AD version 2's workbook; the first worksheet. Its frame rate (25 fps unless changed) is picked in the script card once it is added. |
 | Video | 500 MB | `.mp4` (H.264) plays everywhere; `.mov` often does not. Must start at `00:00:00:00`. |
 
-Settings (under "Change", Generate only): timecode frame rate and worksheet name. An AD Tool V2 run
-needs no settings: its report carries its own frame rate and timings.
+Where the other tools' output is found: `AD_V2_RUNTIME_DIR` (default: this checkout's `v2/runtime`)
+and `AD_TOOL_OUTPUT_DIR` (default: this checkout's `output/` if it exists, else
+`../text_to_audio/output`, which is where the AD tool runs on zibanka-server).
 
-FFmpeg must be installed on the server: Generate fits every line with it, and line speed uses it.
+FFmpeg must be installed on the server: AD tracks are converted with it, and line speed uses it.
 
 The ElevenLabs key is read from `quality_check/.env`, or from `v2/.env` if this app's own key is empty.
 
-## How the dub is made (Block 2)
+## How the dub is made (Block 2, no longer on the page)
 
-`dubbing.py` runs AD version 2's pipeline step for step, calling the `v2` modules directly:
+The page no longer offers this: the Dubbing Tool makes the dub. The code stays, because editing
+a line regenerates it the same way, and `POST /sessions` with a script still runs it. `dubbing.py` runs AD version 2's pipeline step for step, calling the `v2` modules directly:
 `ElevenLabsClient` for each row (VOICE ID and audio tags from the Excel), pass 2 (FFmpeg between
 0.80x and 1.20x; nothing for a line within 2% of its slot; `v2/audio_speed.py`), `place_dialogue` for
 collisions, `build_track` per character. It does not call Gemini: a line that would need more than
@@ -63,14 +73,13 @@ used (a test checks this).
   restart mid-dub is reported the same way and resumes the same way.
 - Requests are sequential and never retried automatically, as in AD version 2.
 - Each session dubs the whole episode once, which uses ElevenLabs credits each time an episode is loaded.
-  To review audio that is already dubbed, use **Use AD Tool V2 audio** instead.
 
-## Use AD Tool V2 audio
+## Dubbing Tool runs (a Dubbing zip, or recent output on this server)
 
-AD Tool V2 writes `run.json` next to each run's ZIP in `v2/runtime/<job>/`; finished runs are listed
-here, newest first (30 at most). If AD Tool V2 runs from a different folder than this app, set
-`AD_V2_RUNTIME_DIR` to its `v2/runtime` folder. A run made elsewhere can be uploaded as its ZIP instead (kept 24
-hours). After picking the run and the episode:
+AD Tool V2 (the Dubbing Tool) writes `run.json` next to each run's ZIP in `v2/runtime/<job>/`;
+finished runs are in the server's recent list. A run that is no longer on the server (or was made on
+another one) is uploaded with **Upload Dubbing zip** instead (kept 15 hours). Either way, after
+picking the episode:
 
 - Only these are read from the ZIP: `processing_report.csv`, `pass1/lines/` and `pass2/lines/`
   (`ep<episode>_<character>_row<row>.wav`, the names from `v2.exporter.line_name`). The report gives
@@ -86,9 +95,69 @@ hours). After picking the run and the episode:
   marked `MANUAL_REVIEW` or `SKIPPED_REWRITE` (one or two words, not rewritten) keep their note, and
   the review lists how many there are.
 - The ZIP's `script.xlsx` is kept only so the export can write changed lines back into it.
-- ZIPs from an earlier AD Tool V2 (no `pass1/lines/` and `pass2/lines/`, or an older report) are refused with a
+- Runs from an earlier AD Tool V2 (no `pass1/lines/` and `pass2/lines/`, or an older report) are refused with a
   message to run the script again.
 - Editing a line's words still makes one ElevenLabs request for that line, fitted like the rest.
+## The audio card
+
+Two coloured buttons, one per tool, so a ZIP can't be read as the wrong kind. An AD tool ZIP put in
+the old single ZIP upload was read as a Dubbing Tool ZIP and failed.
+
+Before anything is uploaded, the page reads the ZIP's list of files (its central directory, at the
+end of the file) and checks it matches the button:
+
+- a Dubbing Tool ZIP has `processing_report.csv` and `pass1/` / `pass2/` line clips;
+- an AD tool ZIP has `*_main.wav` and `*_overlap_N.wav` and nothing from the Dubbing Tool.
+
+A ZIP in the wrong button is refused at once with "Use Upload AD zip instead" (or "Upload Dubbing zip").
+The server repeats every check, so a ZIP that skips the page is refused the same way.
+
+### Recent output on this server
+
+**Or check the server for recent output** opens a list of what both tools finished on this server,
+newest first, tagged AD or Dubbing (`GET /recent`). They keep their output for 15 hours. An AD
+tool job is listed once its `audio_description.zip` is complete (its `clips/` and `tracks/`
+folders are gone). Picking one needs no upload: a Dubbing Tool run is read in place, and an AD
+tool ZIP is hard-linked into the session (copied if the two apps are on different disks), so the
+AD tool's own copy is never touched.
+
+### Upload Dubbing zip
+
+The ZIP uploads as soon as it is chosen (`POST /v2-runs`), because its episodes are listed in its
+report. The episode is then picked, and the review is the same as for
+[a run on this server](#dubbing-tool-runs-a-dubbing-zip-or-recent-output-on-this-server), editing
+and export included. The script, frame rate and timings all come from the ZIP, so the script card
+says "Comes with the Dubbing Tool run" instead of taking a file.
+
+### Upload AD zip
+
+For the AD tool's output (port 5070). The page lists the tracks it found (main first, then overlap
+tracks by number). The ZIP uploads once the review starts, alongside the video
+(`POST /session/<id>/audio`). When it arrives, `uploaded_audio.py`:
+
+1. checks the server has room for the unpacked tracks (their total size, plus the largest, plus 2 GB);
+2. unpacks one track at a time and converts it with FFmpeg to 24 kHz mono 16-bit WAV, so only one
+   unpacked file is on disk at a time;
+3. names the lanes from the part of the file names that differs: "Main", "Overlap 1", ...;
+4. deletes the ZIP once every track is converted (a retry reuses tracks already converted).
+
+**The script is optional.** It can be the AD tool's script (TCR IN, TCR OUT and the narration in the
+first three columns, `.xlsx` or `.csv`, with or without a header row) or AD version 2's workbook.
+The first worksheet is read, at the frame rate picked in the script card (25 fps unless changed). With a script:
+
+- Each line goes on the lane with the most sound between its TCR IN and TCR OUT, and the panel
+  shows that lane's name ("Main", "Overlap 1") as the speaker.
+- Where the line's audio starts and ends is measured on that lane from the waveform. Sound above
+  about -33 dBFS counts, and the line ends at the first 0.5 s of silence after TCR OUT or where the
+  next line on that lane starts. Audio running more than 3 frames past TCR OUT gets the usual `+1.5 s`
+  badge.
+- A line with no sound in any lane between TCR IN and TCR OUT gets a red **no audio** badge and is
+  counted in the summary.
+
+Without a script, the lanes and player work as usual, but the script panel is empty and there are no
+subtitles. AD tracks are for checking only: editing, line speed and export are hidden, and the
+server refuses them (409).
+
 ## Script panel and subtitles (Block 4)
 
 - The **Script** tab lists every line: TCR IN, character, text (audio tags in amber), and badges
@@ -187,9 +256,11 @@ Click or drag anywhere on the lanes to scrub. Double-click a volume slider to re
 ## Sessions
 
 Each episode gets `quality_check/runtime/<session id>/` holding the script, clips, tracks, peaks and
-video. Uploaded AD Tool V2 ZIPs are kept in `quality_check/runtime/uploads/`. Reloading the page reopens the session where it was (dubbing or review). *New episode* and
-*Cancel* delete the session (and stop dubbing before its next ElevenLabs request); anything older
-than 15 hours (sessions and uploaded ZIPs) is removed automatically. Quality Check only reads
+video (and, for an AD zip, the ZIP until its tracks are converted). Uploaded Dubbing Tool ZIPs are kept
+in `quality_check/runtime/uploads/`. Reloading the page reopens the session where it was (dubbing or
+review). If it is reloaded while an AD zip is still uploading, cancel and upload it again. *New
+episode* and *Cancel* delete the session (and stop dubbing before its next ElevenLabs request);
+anything older than 15 hours (sessions and uploaded ZIPs) is removed automatically. Quality Check only reads
 `v2/runtime`; it never changes or removes AD Tool V2's runs.
 
 ## Tests

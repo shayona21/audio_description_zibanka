@@ -18,9 +18,10 @@ from quality_check.tests.helpers import (ONE_EPISODE, SECOND_EPISODE, dub_zip, f
 from v2.audio_speed import measure, pass2_speed
 
 
-def make_client(runtime, synthesize=fake_voice, v2_runtime=None):
+def make_client(runtime, synthesize=fake_voice, v2_runtime=None, ad_output=None):
     return create_app({"RUNTIME_DIR": runtime, "TESTING": True, "SYNTHESIZE": synthesize,
-                       "V2_RUNTIME_DIR": v2_runtime or Path(runtime).parent / "v2_runtime"}).test_client()
+                       "V2_RUNTIME_DIR": v2_runtime or Path(runtime).parent / "v2_runtime",
+                       "AD_OUTPUT_DIR": ad_output or Path(runtime).parent / "ad_output"}).test_client()
 
 
 def natural_ms(text):
@@ -507,8 +508,8 @@ class ImportTests(unittest.TestCase):
         newer = self.server_run(finished=200.0)
         self.server_run(rows=ONE_EPISODE, status="running")             # not finished: not listed
         (self.v2_runtime / "not-a-run").mkdir()
-        runs = self.client.get("/v2-runs").get_json()["runs"]
-        self.assertEqual([r["id"] for r in runs], [newer, older])
+        runs = self.client.get("/recent").get_json()["runs"]
+        self.assertEqual([(r["kind"], r["id"]) for r in runs], [("dub", newer), ("dub", older)])
         self.assertEqual(runs[0]["episodes"], ["1", "2"])
         details = self.client.get(f"/v2-runs/{newer}").get_json()
         self.assertEqual([e["episode"] for e in details["episodes"]], ["1", "2"])
@@ -618,6 +619,13 @@ class ImportTests(unittest.TestCase):
         response = upload(old.getvalue())
         self.assertEqual(response.status_code, 400)
         self.assertIn("earlier AD Tool V2", response.get_json()["error"])
+        ad = io.BytesIO()
+        with zipfile.ZipFile(ad, "w") as archive:           # the AD tool's ZIP, put in the wrong button
+            archive.writestr("Show_EP7_main.wav", b"RIFF")
+            archive.writestr("Show_EP7_overlap_1.wav", b"RIFF")
+        response = upload(ad.getvalue())
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("Use Upload AD zip", response.get_json()["error"])
         self.assertFalse(any((self.runtime / "uploads").iterdir()))      # refused uploads are not kept
 
         run_id = self.server_run(rows=ONE_EPISODE)
