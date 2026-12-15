@@ -74,6 +74,7 @@ export class LaneView {
         this.handlers = handlers;
         this.cuts = cuts || { points: [], deleted: [] };
         this.stem = stem;
+        this.overlaps = [];               // [{ track, start_ms, end_ms }]: audio over the original dialogue
         this.buffers = [];
         this.laneHeight = laneHeight;
         this.scissor = false;
@@ -145,6 +146,11 @@ export class LaneView {
     /** Decoded samples per track (and the stem last), for sharp waveforms when zoomed in. */
     setBuffers(buffers) {
         this.buffers = buffers;
+        this.draw();
+    }
+
+    setOverlaps(regions) {
+        this.overlaps = regions || [];
         this.draw();
     }
 
@@ -526,6 +532,8 @@ export class LaneView {
         for (const lane of this.linesByTrack) {
             for (const line of lane) g.fillRect(line.start_ms / 1000 * scale, 5, Math.max(1, (line.end_ms - line.start_ms) / 1000 * scale), OVERVIEW_HEIGHT - 10);
         }
+        g.fillStyle = '#e03131';          // overlaps, so they can be found from anywhere
+        for (const r of this.overlaps) g.fillRect(r.start_ms / 1000 * scale, 2, Math.max(2, (r.end_ms - r.start_ms) / 1000 * scale), OVERVIEW_HEIGHT - 4);
         const x = this.view.start * scale;
         const w = Math.max(3, this.view.span * scale);
         g.fillStyle = 'rgba(4, 79, 137, 0.16)';
@@ -654,6 +662,18 @@ export class LaneView {
             const h = Math.sqrt(peak / 255) * (mid - 5);
             g.fillStyle = deleted.length && isCut(t0) ? faint : colour;
             g.fillRect(c / dpr, mid - h, 1 / dpr, h * 2);
+        }
+
+        // Overlaps with the original dialogue: red over the track's audio, and over the stem where it
+        // collides with any track. Drawn on top of the waveform so they can't be missed.
+        const hits = isStem ? this.overlaps : this.overlaps.filter(r => r.track === track);
+        for (const r of hits) {
+            const x0 = msToX(r.start_ms), x1 = msToX(r.end_ms);
+            if (x1 < 0 || x0 > width) continue;
+            g.fillStyle = 'rgba(224, 49, 49, 0.22)';
+            g.fillRect(x0, 2, Math.max(2, x1 - x0), height - 4);
+            g.fillStyle = '#e03131';
+            g.fillRect(x0, 2, Math.max(2, x1 - x0), 3);
         }
 
         // Splits: a dashed line with a notch at the top, on this lane only.

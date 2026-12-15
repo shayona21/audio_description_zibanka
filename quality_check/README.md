@@ -267,6 +267,27 @@ tools). Either way: upload the file, or pick it from Google Drive.
 - It plays as the last lane, **Vocal stem**, with mute, solo and volume like the rest. Solo it with
   one AD track to hear exactly where they collide. ✕ removes it.
 - It is never in **Download audio** or the export, and the scissor doesn't cut it.
+- **Replace vocal stem** (the same button, once a stem is in) swaps a wrong stem for the right one.
+
+### Overlaps with the original dialogue
+
+As soon as the stem is in, the page finds every place where a track plays over the original
+dialogue (`static/overlaps.js`, from the 10 ms waveform peaks the page already has):
+
+- A 10 ms stretch overlaps when the track is louder than about −33 dBFS (as "no audio" uses), the
+  stem is louder than the **Stem level** (−30 dBFS to start), and that piece of the track was not
+  deleted with the scissor. Overlaps less than 0.2 s apart are joined; overlaps shorter than
+  0.15 s are ignored (a breath, the tail of a word).
+- Shown as red on the track's lane and on the stem's, red marks in the whole-episode bar, an
+  "overlaps 1.0 s" badge on the line, and a count in the header and the waveform tools.
+- **O** (or ›) jumps to the next overlap, Shift+O (or ‹) to the previous: the playhead goes just
+  before it, the view zooms to it and its line is selected.
+- **Stem level**: raise it if music bleeding into the stem shows up as overlaps, lower it if quiet
+  dialogue is missed. Kept in the browser with the other view settings.
+- It runs again after every split, delete, undo, line change and stem level change, so deleting the
+  colliding piece clears its overlap.
+- The stem must start at 00:00:00:00 like the video; a stem from a different edit would mark the
+  wrong places.
 
 **Google Drive** (optional). Set in `quality_check/.env` (see `.env.example`):
 `GOOGLE_SERVICE_ACCOUNT_FILE` (the service account's JSON key, kept outside the repository) and
@@ -310,6 +331,7 @@ most). Without these settings the Drive list is simply not shown.
 | + / − | Zoom the waveform in or out |
 | Z | Zoom to the selected line |
 | C | Scissor on or off (Esc: off) |
+| O / Shift + O | Next or previous overlap with the original dialogue |
 | Ctrl + Z / Ctrl + Shift + Z | Undo or redo a split or delete |
 
 Click or drag anywhere on the lanes to scrub. Ctrl + wheel zooms, Shift + wheel moves along.
@@ -333,6 +355,8 @@ real `v2` pipeline. Like `v2`, they need Python 3.11 or 3.12 for `pydub`.
 ```sh
 quality_check/.venv/bin/python -m unittest discover -s quality_check/tests -t . -v
 ```
+
+The overlap finder has its own check, run with Node: `node quality_check/tests/test_overlaps.mjs`.
 
 ## Two-pass speed test (`tools/two_pass_test.py`)
 

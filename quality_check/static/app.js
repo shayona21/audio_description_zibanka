@@ -1,4 +1,5 @@
 import { MultitrackPlayer } from './player.js';
+import { findOverlaps, dbToPeak, DEFAULT_STEM_DB } from './overlaps.js';
 import { LaneView, MIN_SPAN, MAX_SPAN } from './lanes.js';
 import { ScriptPanel, renderDialogue } from './script.js';
 
@@ -19,7 +20,7 @@ const colourFor = i => CAST_COLOURS[i % CAST_COLOURS.length];
 
 // How the reviewer likes the review laid out, kept in this browser between visits.
 const VIEW_KEY = 'qc-view';
-const VIEW_DEFAULTS = { videoRatio: 0.4, span: MAX_SPAN, laneHeight: 96 };
+const VIEW_DEFAULTS = { videoRatio: 0.4, span: MAX_SPAN, laneHeight: 96, stemDb: DEFAULT_STEM_DB };
 function loadView() {
     try { return { ...VIEW_DEFAULTS, ...JSON.parse(localStorage.getItem(VIEW_KEY) || '{}') }; }
     catch (_) { return { ...VIEW_DEFAULTS }; }
@@ -46,6 +47,9 @@ const state = {
     cuts: { points: [], deleted: [] },                    // the scissor tool's splits and deleted pieces
     history: { undo: [], redo: [] },
     scissor: false,
+    // Where tracks play over the original dialogue: found once the vocal stem is in.
+    overlaps: { regions: [], byRow: new Map(), key: '' },
+    stemPeaks: null,
     view: loadView(),                                     // video width, zoom, lane height: kept between visits
     video: { file: null, status: 'empty', durationMs: null, error: '', url: null },
     dub: null,            // { id, record, upload: {status, loaded, total, error}, poll }
@@ -1116,7 +1120,8 @@ function renderFacts(session) {
             fact(clockText(audio.duration_ms), 'long'),
             ...(audio.lines.length ? [fact(audio.lines.length, audio.lines.length === 1 ? 'line' : 'lines'), fact(s.fps, 'fps')] : []),
             ...(audio.overrun_lines ? [fact(audio.overrun_lines, 'past TCR OUT', 'fact-warn')] : []),
-            ...(silent ? [fact(silent, silent === 1 ? 'line with no audio' : 'lines with no audio', 'fact-warn')] : []));
+            ...(silent ? [fact(silent, silent === 1 ? 'line with no audio' : 'lines with no audio', 'fact-warn')] : []),
+            ...overlapFacts(fact));
         return;
     }
     $('episode-facts').replaceChildren(
@@ -1124,7 +1129,17 @@ function renderFacts(session) {
         fact(s.characters.length, s.characters.length === 1 ? 'character' : 'characters'),
         fact(s.fps, 'fps'),
         ...(audio.overrun_lines ? [fact(audio.overrun_lines, 'past TCR OUT', 'fact-warn')] : []),
-        ...(edited ? [fact(edited, edited === 1 ? 'line edited' : 'lines edited', 'fact-edit')] : []));
+        ...(edited ? [fact(edited, edited === 1 ? 'line edited' : 'lines edited', 'fact-edit')] : []),
+        ...overlapFacts(fact));
+}
+
+/** The overlap count for the header: lines when there is a script, else stretches of audio. */
+function overlapFacts(fact) {
+    if (!state.stemPeaks) return [];
+    const { regions, byRow } = state.overlaps;
+    if (byRow.size) return [fact(byRow.size, byRow.size === 1 ? 'line overlaps dialogue' : 'lines overlap dialogue', 'fact-bad')];
+    if (regions.length) return [fact(regions.length, regions.length === 1 ? 'overlap with dialogue' : 'overlaps with dialogue', 'fact-bad')];
+    return [fact('No', 'overlaps with dialogue', 'fact-ok')];
 }
 
 async function openReview(session) {
@@ -1150,7 +1165,11 @@ async function openReview(session) {
     updateUndoButtons();
     setScissor(false);
     $('lane-height').value = String(state.view.laneHeight);
-    $('stem-add').hidden = Boolean(session.stem);
+    state.stemPeaks = null;
+    state.overlaps = { regions: [], byRow: new Map(), key: '' };
+    $('stem-level').value = String(state.view.stemDb);
+    $('stem-level-value').textContent = `${state.view.stemDb} dB`.replace('-', '−');
+    setStemButton(session.stem);
 
     showView('review');
     applyStageSize();
@@ -1339,6 +1358,8 @@ async function applyLineChange(body, row, verb) {
     state.lanes.setCuts(state.cuts);
     player.setDeleted(deletedRanges());
     state.panel.setLines(body.audio.lines);
+    state.overlaps.key = '';          // the panel was redrawn without badges
+    refreshOverlaps();
     renderFacts(body);
     renderNotes(body);
     updateSpeedControl();
@@ -1553,6 +1574,7 @@ function setCuts(next, { record = true, label = '' } = {}) {
     state.player.setDeleted(deletedRanges());
     updateUndoButtons();
     saveCutsSoon();
+    refreshOverlaps();
     if (label === 'Delete piece') toast('Piece deleted. Ctrl+Z to undo.');
 }
 
@@ -1617,7 +1639,7 @@ let stemPoll = 0;
 function handleStem(stem) {
     clearTimeout(stemPoll);
     state.session.stem = stem;
-    $('stem-add').hidden = Boolean(stem);
+    setStemButton(stem);
     if (!stem) return;
     if (stem.status === 'ready') { loadStem(stem); return; }
     state.lanes.setStem({ ...stem, playable: false });
@@ -1644,6 +1666,8 @@ async function loadStem(stem) {
         if (state.player !== player || state.session !== session) return;
         state.lanes.setStem({ ...stem, peaks: peaks.peaks, playable: true });
         state.lanes.setBuffers(player.tracks.map(t => t.buffer));
+        state.stemPeaks = peaks;
+        refreshOverlaps();
         updateMix();
     } catch (error) {
         state.lanes.setStem({ ...stem, status: 'error', error: error.message, playable: false });
@@ -1655,7 +1679,10 @@ async function addStemInReview(choice) {
     const name = choice.file ? choice.file.name : choice.drive.name;
     const problem = choice.file ? stemProblem(choice.file) : '';
     if (problem) { toast(`${name}: ${problem}`); return; }
-    $('stem-add').hidden = true;
+    // A new stem replaces the one there (if any): its overlaps go until the new one is in.
+    state.stemPeaks = null;
+    refreshOverlaps();
+    setStemButton({ status: 'converting' });
     state.lanes.setStem({ status: 'converting', name, playable: false,
                           progress: choice.file ? { phase: 'uploading', done: 0, total: choice.file.size } : null });
     try {
@@ -1673,6 +1700,7 @@ async function addStemInReview(choice) {
     } catch (error) {
         if (state.session !== session) return;
         state.lanes.setStem({ status: 'error', name, error: error.message, playable: false });
+        setStemButton({ status: 'error' });
     }
 }
 $('stem-add').addEventListener('click', () => state.lanes && openStemPicker(addStemInReview));
@@ -1693,9 +1721,84 @@ async function removeStem() {
     session.stem = null;
     state.lanes.setStem(null);
     state.lanes.setBuffers(state.player.tracks.map(t => t.buffer));
-    $('stem-add').hidden = false;
+    state.stemPeaks = null;
+    refreshOverlaps();
+    setStemButton(null);
     updateMix();
 }
+
+/** The stem button stays: "Vocal stem" adds one, "Replace vocal stem" swaps a wrong one. */
+function setStemButton(stem) {
+    const preparing = stem && (stem.status === 'converting' || stem.status === 'fetching' || stem.status === 'loading');
+    $('stem-add').hidden = false;
+    $('stem-add').disabled = Boolean(preparing);
+    $('stem-add-label').textContent = stem ? 'Replace vocal stem' : 'Vocal stem';
+    $('stem-add').title = preparing ? 'The vocal stem is being prepared'
+        : stem ? 'Choose a different vocal stem: it replaces the one in the review'
+        : "Add the original episode's vocal stem as a lane, to check overlaps";
+}
+
+/* ---------------- overlaps with the original dialogue ---------------- */
+
+/** Find overlaps again (stem loaded, cuts or a line changed, stem level moved) and show them. */
+function refreshOverlaps() {
+    const session = state.session;
+    const lanes = state.lanes;
+    if (!session || !lanes) return;
+    let found = { regions: [], byRow: new Map() };
+    if (state.stemPeaks) {
+        const ranges = deletedRanges();
+        found = findOverlaps({
+            tracks: session.audio.tracks.map((t, i) => ({
+                index: t.index, perSecond: lanes.peaks.per_second,
+                peaks: lanes.peaks.tracks[String(t.index)] || [],
+                deleted: ranges[i].map(([a, b]) => [a * 1000, b * 1000]) })),
+            stem: { peaks: state.stemPeaks.peaks, perSecond: state.stemPeaks.per_second },
+            lines: session.audio.lines,
+            stemThreshold: dbToPeak(state.view.stemDb),
+        });
+    }
+    lanes.setOverlaps(found.regions);
+    // Badges in the script panel: redraw it only when they changed (it keeps the selection).
+    const key = [...found.byRow].join(';');
+    if (key !== state.overlaps.key && state.panel) {
+        state.panel.setLines(session.audio.lines.map(l => ({ ...l, overlap_ms: found.byRow.get(l.row) || 0 })));
+    }
+    state.overlaps = { ...found, key };
+    $('overlap-tools').hidden = !state.stemPeaks;
+    const lines = found.byRow.size;
+    const count = lines || found.regions.length;
+    $('overlap-count').textContent = lines ? `${lines} ${lines === 1 ? 'line overlaps' : 'lines overlap'}`
+        : count ? `${count} ${count === 1 ? 'overlap' : 'overlaps'}` : 'No overlaps';
+    $('overlap-count').classList.toggle('has-overlaps', count > 0);
+    $('overlap-prev').disabled = $('overlap-next').disabled = !count;
+    renderFacts(session);
+}
+
+/** Jump to the next (or previous) overlap: the playhead goes just before it and its line is selected. */
+function stepOverlap(direction) {
+    const regions = state.overlaps.regions;
+    if (!regions.length || !state.player) return;
+    const now = state.player.currentTime * 1000;
+    const target = direction > 0
+        ? regions.find(r => r.start_ms - 300 > now + 50)
+        : [...regions].reverse().find(r => r.start_ms - 300 < now - 50);
+    const region = target || (direction > 0 ? regions[0] : regions[regions.length - 1]);
+    const line = state.session.audio.lines.find(l => l.char_index === region.track
+        && l.audio_start_ms <= region.end_ms && l.audio_end_ms >= region.start_ms);
+    if (line && state.panel) state.panel.select(line.row, true);
+    state.player.seek(Math.max(0, region.start_ms / 1000 - 0.3));
+    state.lanes.setFollow(false);
+    state.lanes.showRange(Math.max(0, region.start_ms - 1500), region.end_ms + 1500);
+}
+$('overlap-next').addEventListener('click', () => stepOverlap(1));
+$('overlap-prev').addEventListener('click', () => stepOverlap(-1));
+$('stem-level').addEventListener('input', () => {
+    const db = Number($('stem-level').value);
+    $('stem-level-value').textContent = `${db} dB`.replace('-', '−');
+    saveView({ stemDb: db });
+    refreshOverlaps();
+});
 
 /* ================================================================ Block 6: export */
 
@@ -1806,6 +1909,8 @@ document.addEventListener('keydown', event => {
         state.lanes.zoomBy(2);
     } else if (event.key === 'z' || event.key === 'Z') {
         zoomToLine();
+    } else if (event.key === 'o' || event.key === 'O') {
+        stepOverlap(event.shiftKey ? -1 : 1);
     } else if (event.key === 'c' || event.key === 'C') {
         setScissor(!state.scissor);
     } else if (event.key === 'Escape' && state.scissor) {

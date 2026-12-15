@@ -246,6 +246,7 @@
                         <div><dt><span class="lg-split"></span></dt><dd>A split made with the scissor</dd></div>
                         <div><dt><span class="lg-cut"></span></dt><dd>A deleted piece: silent, and left out of the download</dd></div>
                         <div><dt><span class="lg-stem"></span></dt><dd>The original vocal stem, to spot overlaps</dd></div>
+                        <div><dt><span class="lg-overlap"></span></dt><dd>Audio playing over the original dialogue</dd></div>
                     </dl>
                 </section>
                 <section class="side-block">
@@ -256,6 +257,7 @@
                         <div><dt><kbd>+</kbd> <kbd>−</kbd></dt><dd>Zoom the waveform in or out (or Ctrl + wheel)</dd></div>
                         <div><dt><kbd>Z</kbd></dt><dd>Zoom to the selected line</dd></div>
                         <div><dt><kbd>C</kbd></dt><dd>Scissor on or off; right-click a piece to delete it</dd></div>
+                        <div><dt><kbd>O</kbd></dt><dd>Next overlap with the original dialogue (Shift: previous)</dd></div>
                         <div><dt><kbd>Ctrl</kbd> <kbd>Z</kbd></dt><dd>Undo a split or delete (Shift: redo)</dd></div>
                         <div><dt><kbd>Shift</kbd> + wheel</dt><dd>Move along the waveform</dd></div>
                         <div><dt><kbd>1</kbd>–<kbd>9</kbd></dt><dd>Mute a track (Shift: solo)</dd></div>
@@ -340,9 +342,23 @@
                     <option value="136">Extra tall</option>
                 </select>
             </label>
+            <div class="overlap-tools" id="overlap-tools" hidden>
+                <button class="tool-btn icon-only" id="overlap-prev" type="button" title="Previous overlap (Shift+O)" aria-label="Previous overlap">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>
+                </button>
+                <span class="overlap-count" id="overlap-count" role="status">No overlaps</span>
+                <button class="tool-btn icon-only" id="overlap-next" type="button" title="Next overlap (O)" aria-label="Next overlap">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+                </button>
+                <label class="tool-select" title="How loud the original dialogue must be to count. Raise it if music bleeding into the stem shows as overlaps; lower it if quiet speech is missed.">
+                    <span>Stem level</span>
+                    <input type="range" id="stem-level" min="-45" max="-15" step="1" value="-30" aria-label="Stem level for overlaps (dBFS)">
+                    <output id="stem-level-value" for="stem-level">−30 dB</output>
+                </label>
+            </div>
             <button class="tool-btn stem-btn" id="stem-add" type="button" title="Add the original episode's vocal stem as a lane, to check overlaps">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-                Vocal stem
+                <span id="stem-add-label">Vocal stem</span>
             </button>
         </div>
     </div>

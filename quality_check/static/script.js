@@ -96,6 +96,7 @@ export class ScriptPanel {
         if (line.line_speed && line.line_speed !== 1) badges.append(el('span', {
             className: `badge badge-speed${line.speed_set ? ' is-set' : ''}`, textContent: `${line.line_speed.toFixed(2)}x`,
             title: line.speed_set ? 'Speed set in review' : 'Fitted to its slot (TCR IN to TCR OUT) by FFmpeg' }));
+        if (line.overlap_ms) badges.append(el('span', { className: 'badge badge-overlap', textContent: `overlaps ${(line.overlap_ms / 1000).toFixed(1)} s`, title: 'This line plays over the original dialogue (vocal stem)' }));
         if (line.silent) badges.append(el('span', { className: 'badge badge-silent', textContent: 'no audio', title: 'No sound in any track between TCR IN and TCR OUT' }));
         if (line.delay_ms) badges.append(el('span', { className: 'badge badge-late', textContent: `late ${seconds(line.delay_ms)}`, title: "Starts late because this character's previous line ran long" }));
 
