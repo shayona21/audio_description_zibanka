@@ -21,7 +21,7 @@ from tts_client import (
     validate_provider_api_key, validate_voice,
 )
 from audio_builder import write_track_files
-from audio_overlap import fix_overlaps
+from audio_overlap import MAX_FIX_SPEED, fix_overlaps
 from audio_speed import adjust_audio_speed, check_speed_support
 import audio_speed
 from drive_upload import upload_to_drive
@@ -154,6 +154,7 @@ def index():
         languages_by_provider=LANGUAGES_BY_PROVIDER,
         default_language=DEFAULT_LANGUAGE,
         max_speed_rate=audio_speed.MAX_SPEED_RATE,
+        max_fix_speed=MAX_FIX_SPEED,
     )
 
 
@@ -374,12 +375,13 @@ def process_job(job_id, upload_path, voice=None, speed=1.0,
             clip_paths.append(adjust_audio_speed(clip_path, speed))
 
         check_stop(job_id)
-        # Step 3: Fix overlaps (speed up below 1.5x, else move the line, unchanged,
-        # to an overlap track). Every line keeps its start timecode.
+        # Step 3: Fix overlaps (speed up below MAX_FIX_SPEED, else move the line,
+        # unchanged, to an overlap track). Every line keeps its start timecode.
         placements = fix_overlaps(rows, clip_paths, progress_callback=report)
 
         check_stop(job_id)
-        # Step 4: Write each track to disk as a stream and package them in a ZIP.
+        # Step 4: Write each track that holds a line (main only, if nothing overlapped)
+        # to disk as a stream and package them in a ZIP.
         # Tracks keep a 5 s buffer after the last end timecode (duration_ms, above)
         # and are extended if needed so no speech is cut off.
         output_path = write_track_files(

@@ -5,7 +5,7 @@ Lines are handled in start-time order. For each line:
 1. Overlap: the line would still be playing when the next line's TCR IN arrives.
    No overlap -> main track, unchanged.
 2. The speed that fixes it = the line's length / the time until the next TCR IN.
-3. Below MAX_FIX_SPEED (1.5x): the line is sped up with FFmpeg (pitch preserved) and
+3. Below MAX_FIX_SPEED (1.3x): the line is sped up with FFmpeg (pitch preserved) and
    stays on the main track.
 4. Otherwise the line is kept unchanged and placed on an overlap track, at its TCR IN:
    overlap track 1 if it is free at that moment, else overlap track 2, else a new
@@ -13,6 +13,10 @@ Lines are handled in start-time order. For each line:
 
 Every line starts at its TCR IN. No line is ever pushed later. Lines on different tracks
 may play at the same time; that is left to manual QC editing.
+
+Overlap tracks are created only when a line is placed on one, and always in order (1, then
+2, ...), so the tracks used are 0..N with no gaps. audio_builder.write_track_files writes
+exactly those: a script with no overlaps gives the main track alone.
 
 Memory: only the WAV header of each clip is read to get its length (no audio is decoded),
 and a clip may be WAV bytes or a path to a WAV file on disk. A sped-up clip given as a
@@ -28,7 +32,7 @@ from typing import NamedTuple
 
 from audio_speed import apply_tempo
 
-MAX_FIX_SPEED = 1.3   
+MAX_FIX_SPEED = 1.3   # a line is only sped up when the fix needs less than this
 MAIN_TRACK = 0        # track 0 = main; 1, 2, ... = overlap tracks
 _UNKNOWN_SIZE = 0xFFFFFFFF   # FFmpeg leaves this in the header when writing WAV to a pipe
 
@@ -196,7 +200,10 @@ def fix_overlaps(ad_rows, audio_clips, progress_callback=print):
 
         placements.append(Placement(row, clip, start_ms, track, speed))
 
-    counts = [sum(1 for p in placements if p.track == t) for t in range(len(overlap_ends) + 1)]
-    progress_callback("Tracks: " + " · ".join(
-        f"{track_name(t).capitalize()}: {n} rows" for t, n in enumerate(counts)))
+    if not overlap_ends:
+        progress_callback(f"No overlaps: all {len(placements)} rows fit on the main track.")
+    else:
+        counts = [sum(1 for p in placements if p.track == t) for t in range(len(overlap_ends) + 1)]
+        progress_callback("Tracks: " + " · ".join(
+            f"{track_name(t).capitalize()}: {n} rows" for t, n in enumerate(counts)))
     return placements

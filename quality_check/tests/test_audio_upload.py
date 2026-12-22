@@ -302,6 +302,9 @@ class NamingTests(unittest.TestCase):
         self.assertEqual(track_order(names), [1, 2, 0])
         self.assertEqual(track_labels([names[i] for i in [1, 2, 0]]), ["Main", "Overlap 1", "Overlap 2"])
         self.assertEqual(track_labels(["ep1_kuhu.wav", "ep1_ravi.wav"]), ["Kuhu", "Ravi"])
+        # An AD ZIP with no overlaps holds the main track alone; it is still labelled by role.
+        self.assertEqual(track_labels(["Show_EP7_main.wav"]), ["Main"])
+        self.assertEqual(common_title(["Show_EP7_main.wav"]), "Show_EP7")
         self.assertEqual(track_labels(["mix.wav", "mix.mp3"]), ["Mix", "Mix (2)"])
         self.assertEqual(common_title(["Show_EP7_main.wav"]), "Show_EP7")
         self.assertEqual(common_title(["a.wav", "b.wav"]), "")

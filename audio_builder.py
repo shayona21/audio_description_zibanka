@@ -4,6 +4,9 @@
 # Each track (main, overlap 1, overlap 2, ...) is a WAV file that starts at 00:00 and is
 # the same length as every other track, so they line up when placed in an editor.
 #
+# Only tracks that hold at least one line are written. A script with no overlaps gives a
+# ZIP with just the main track; overlap tracks appear only when lines were placed on them.
+#
 # Memory: no track is ever built in memory. Lines on one track never overlap (see
 # audio_overlap.py), so a track is just silence, line, silence, line, ... written from
 # start to end in small blocks. Memory use stays the same whatever the episode length.
@@ -95,27 +98,46 @@ def write_track(path, placements, total_frames):
         _write_silence(out, total_frames - cursor)
 
 
+def tracks_to_write(placements):
+    """The track numbers to write: exactly the tracks that hold at least one line, in order.
+
+    Raises ValueError if there are no lines, or if the used tracks are not 0, 1, 2, ... with
+    no gap. fix_overlaps always fills tracks in that order, so a gap means a bug upstream;
+    failing here stops a silent or misnumbered track from reaching the client.
+    """
+    if not placements:
+        raise ValueError("No lines to write: the script has no narration rows")
+    used = sorted({p.track for p in placements})
+    if used != list(range(len(used))):
+        raise ValueError(f"Tracks must be numbered 0, 1, 2, ... with no gaps; got {used}")
+    return used
+
+
 def write_track_files(placements, duration_ms, job_dir, progress_callback=print,
                       name_prefix="", zip_name="audio_description.zip"):
-    """Write every track, package them in a ZIP, delete the loose files; return the ZIP path.
+    """Write each track that holds a line, package them in a ZIP, delete the loose files;
+    return the ZIP path.
 
-    Always writes the main track and overlap track 1 (silent if no line needed it), plus
-    overlap tracks 2, 3, ... when lines were placed on them. All tracks have the same
-    length: ``duration_ms``, or longer if a line ends after it, so no speech is cut off.
+    No overlaps -> only the main track. Overlap tracks 1, 2, ... are written only when lines
+    were placed on them; a silent track is never written. All tracks have the same length:
+    ``duration_ms``, or longer if a line ends after it, so no speech is cut off.
     """
     job_dir = Path(job_dir)
+    tracks = tracks_to_write(placements)
     tracks_dir = job_dir / "tracks"
     tracks_dir.mkdir(parents=True, exist_ok=True)
 
-    track_count = max([1] + [p.track for p in placements]) + 1
+    track_count = len(tracks)
     end_frames = [ms_to_frames(p.start_ms) + clip_frames(p.clip) for p in placements]
     total_frames = max([ms_to_frames(duration_ms)] + end_frames)
     minutes = total_frames / SAMPLE_RATE / 60
-    progress_callback(f"Writing {track_count} tracks, {minutes:.1f} minutes each...")
+    noun = "track" if track_count == 1 else "tracks"
+    each = "" if track_count == 1 else " each"
+    progress_callback(f"Writing {track_count} {noun}, {minutes:.1f} minutes{each}...")
 
     zip_path = job_dir / zip_name
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
-        for track in range(track_count):
+        for track in tracks:
             lines = [p for p in placements if p.track == track]
             name = track_filename(track, name_prefix)
             path = tracks_dir / name
@@ -126,5 +148,5 @@ def write_track_files(placements, duration_ms, job_dir, progress_callback=print,
 
     shutil.rmtree(tracks_dir, ignore_errors=True)
     shutil.rmtree(job_dir / "clips", ignore_errors=True)
-    progress_callback(f"Packaged {track_count} tracks in {zip_name}.")
+    progress_callback(f"Packaged {track_count} {noun} in {zip_name}.")
     return zip_path

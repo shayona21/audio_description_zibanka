@@ -300,7 +300,7 @@ async function selectZip(kind, file) {
 
     if (kind === 'ad') {
         if (found === 'dub') return failAudio(check, WRONG_ZIP.ad);
-        if (!found) return failAudio(check, 'There are no audio files in this ZIP. Upload the ZIP the AD tool delivered: it holds a main track and overlap tracks (.wav).');
+        if (!found) return failAudio(check, 'There are no audio files in this ZIP. Upload the ZIP the AD tool delivered: it holds a main track, plus overlap tracks if any lines overlapped (.wav).');
         const tracks = adTracks(entries);
         if (tracks.length > MAX_TRACKS) return failAudio(check, `This ZIP holds ${tracks.length} audio files; at most ${MAX_TRACKS} can be reviewed together.`);
         Object.assign(state.audio, { status: 'ok', tracks });

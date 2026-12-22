@@ -96,7 +96,7 @@ def ad_zip_tracks(zip_path):
         raise AudioError(WRONG_ZIP_FOR_AD)
     if not kind:
         raise AudioError("There are no audio files in this ZIP. Upload the ZIP the AD tool delivered: it holds "
-                         "a main track and overlap tracks (.wav).")
+                         "a main track, plus overlap tracks if any lines overlapped (.wav).")
     audio = [info for info in infos if is_audio_member(info.filename)]
     if len(audio) > MAX_TRACKS:
         raise AudioError(f"This ZIP holds {len(audio)} audio files; at most {MAX_TRACKS} can be reviewed together.")
@@ -143,7 +143,8 @@ def track_order(names):
 def track_labels(names):
     """Short lane names: the part of each file name that differs from the others.
 
-    ``Show_EP7_main.wav`` and ``Show_EP7_overlap_1.wav`` become "Main" and "Overlap 1";
+    ``Show_EP7_main.wav`` and ``Show_EP7_overlap_1.wav`` become "Main" and "Overlap 1" (and a ZIP with
+    no overlaps, ``Show_EP7_main.wav`` alone, still gives "Main");
     ``ep1_kuhu.wav`` and ``ep1_ravi.wav`` become "Kuhu" and "Ravi". A single file keeps its name.
     """
     stems = [Path(name).stem for name in names]
@@ -151,8 +152,12 @@ def track_labels(names):
     cut = max(prefix.rfind(c) for c in "_- .") + 1 if prefix else 0   # cut at a word boundary
     labels = []
     for stem in stems:
+        kind = _ad_track(stem)
+        if kind:   # the AD tool's tracks are named by role, even when the ZIP holds main alone
+            labels.append("Main" if kind == (0, 0) else f"Overlap {kind[1]}")
+            continue
         label = " ".join(stem[cut:].replace("_", " ").split()) or stem
-        if _ad_track(stem) or label.lower() == label:
+        if label.lower() == label:
             label = label[:1].upper() + label[1:]
         labels.append(label)
     seen = {}
