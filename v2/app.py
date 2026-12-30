@@ -94,6 +94,8 @@ def write_run_record(job_dir, record):
 def create_app(config=None):
     load_dotenv(Path(__file__).with_name(".env"))
     app = Flask(__name__)
+    from werkzeug.middleware.proxy_fix import ProxyFix
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
     app.config.update(MAX_CONTENT_LENGTH=20 * 1024 * 1024,
                       RUNTIME_DIR=Path(__file__).with_name("runtime"))
     if config:

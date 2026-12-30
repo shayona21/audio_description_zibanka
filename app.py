@@ -29,7 +29,8 @@ from drive_upload import upload_to_drive
 load_dotenv()
 
 app = Flask(__name__)
-
+from werkzeug.middleware.proxy_fix import ProxyFix
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
 # ── Folders ──────────────────────────────────────────────────────────────────
 BASE_DIR   = Path(__file__).resolve().parent
 UPLOAD_DIR = BASE_DIR / "uploads"

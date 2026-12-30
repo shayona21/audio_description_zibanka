@@ -64,7 +64,7 @@ stopButton.addEventListener('click', async () => {
     stopButton.disabled = true;
     stopButton.textContent = 'Stopping…';
     try {
-        await readResponse(await fetch(`/stop/${activeJob}`, {method: 'POST'}));
+        await readResponse(await fetch(`stop/${activeJob}`, {method: 'POST'}));
     } catch (error) {
         appendLog(error.message, 'error');
         showStop(true);
@@ -149,7 +149,7 @@ async function pollStatus() {
     clearTimeout(pollTimer);
     retry.hidden = true;
     try {
-        const data = await readResponse(await fetch(`/status/${activeJob}`));
+        const data = await readResponse(await fetch(`status/${activeJob}`));
         const lines = data.progress || [];
         lines.slice(lastLogCount).forEach(line => {
             appendLog(line, line.startsWith('Complete') || line.startsWith('Success') ? 'done'
@@ -166,7 +166,7 @@ async function pollStatus() {
                 driveLink.href = data.drive_link;
                 driveLink.hidden = false;
             }
-            byId('download-link').href = `/download/${activeJob}`;
+            byId('download-link').href = `download/${activeJob}`;
             byId('output-file-name').textContent = data.download_name || 'AD_v2_output.zip';
             byId('review-summary').textContent = `${data.success_percent}% of rows within target ${data.success ? '✅' : '❌'} · ${data.tracks} tracks · ${data.rewritten_rows} rows rewritten · ${data.fitted_rows} rows sped up or slowed down · ${data.manual_review_rows} rows for manual review · ${data.skipped_rows} short rows not rewritten · ${data.overrun_rows} rows over TCR OUT`;
             downloadSection.style.display = 'block';
@@ -212,7 +212,7 @@ form.addEventListener('submit', async event => {
     byId('progress-title').textContent = 'Validating workbook';
     appendLog('Uploading and validating your workbook…');
     try {
-        const result = await readResponse(await fetch('/upload', {method: 'POST', body: data}));
+        const result = await readResponse(await fetch('upload', {method: 'POST', body: data}));
         activeJob = result.job_id;
         rememberJob(activeJob);
         await pollStatus();

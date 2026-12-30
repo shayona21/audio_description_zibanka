@@ -100,6 +100,8 @@ def create_app(config=None):
             if value and not os.environ.get(key):
                 os.environ[key] = value
     app = Flask(__name__)
+    from werkzeug.middleware.proxy_fix import ProxyFix
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1, x_prefix=1)
     app.config.update(MAX_CONTENT_LENGTH=max(MAX_VIDEO_BYTES, MAX_ZIP_BYTES, MAX_STEM_BYTES) + 5 * MB,
                       RUNTIME_DIR=HERE / "runtime",
                       # AD version 2's job folders; set AD_V2_RUNTIME_DIR if V2 runs from another checkout.
