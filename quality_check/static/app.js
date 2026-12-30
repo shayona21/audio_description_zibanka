@@ -94,7 +94,7 @@ function toast(message) {
     toastTimer = setTimeout(() => { box.hidden = true; }, 2400);
 }
 function discardSession(id) {
-    if (id) fetch(`/session/${id}`, { method: 'DELETE' }).catch(() => {});
+    if (id) fetch(`session/${id}`, { method: 'DELETE' }).catch(() => {});
 }
 
 /** POST a FormData with upload progress (fetch cannot report upload progress). */
@@ -148,7 +148,7 @@ async function checkScript(file) {
     form.append('source', 'audio');     // reads the AD tool's script and AD version 2's workbook
     let result = { status: 'error', summary: null, error: '' };
     try {
-        const response = await fetch('/check-script', { method: 'POST', body: form });
+        const response = await fetch('check-script', { method: 'POST', body: form });
         const body = await response.json().catch(() => ({}));
         result = response.ok ? { status: 'ok', summary: body.summary, error: '' }
             : { status: 'error', summary: null, error: body.error || `The server could not check the script (HTTP ${response.status}).` };
@@ -317,7 +317,7 @@ async function selectZip(kind, file) {
     render();
     const form = new FormData();
     form.append('dub', file);
-    const job = send('/v2-runs', form, loaded => {
+    const job = send('v2-runs', form, loaded => {
         if (check !== state.audio.check) return;
         state.audio.loaded = loaded;
         renderAudioSlot();
@@ -333,7 +333,7 @@ async function selectZip(kind, file) {
 /** A recent output on this server: nothing to upload. */
 async function selectRecent(run) {
     const check = beginAudio({ kind: run.kind, from: 'server', name: run.name, meta: `On this server, ${dateText(run.finished)}` });
-    const url = run.kind === 'dub' ? `/v2-runs/${run.id}` : `/ad-runs/${run.id}`;
+    const url = run.kind === 'dub' ? `v2-runs/${run.id}` : `ad-runs/${run.id}`;
     try {
         const response = await fetch(url, { cache: 'no-store' });
         const body = await response.json().catch(() => ({}));
@@ -372,7 +372,7 @@ async function toggleRecent() {
         recent.status = 'loading';     // read every time: outputs finish and expire all day
         renderRecent();
         try {
-            const response = await fetch('/recent', { cache: 'no-store' });
+            const response = await fetch('recent', { cache: 'no-store' });
             const body = await response.json();
             if (!response.ok) throw new Error(body.error);
             Object.assign(recent, { status: 'ok', list: body.runs });
@@ -515,7 +515,7 @@ async function openStemPicker(onPick) {
     const list = $('stem-drive-list');
     list.replaceChildren(el('li', { className: 'run-empty' }, 'Looking in Google Drive…'));
     try {
-        const body = await (await fetch('/stems', { cache: 'no-store' })).json();
+        const body = await (await fetch('stems', { cache: 'no-store' })).json();
         if (body.error || !body.files.length) {
             list.replaceChildren(el('li', { className: 'run-empty' }, body.error || 'No audio files in the Drive folder yet.'));
             return;
@@ -794,7 +794,7 @@ $('upload-form').addEventListener('submit', async event => {
     }
     let record;
     try {
-        const response = await fetch('/sessions', { method: 'POST', body: form });
+        const response = await fetch('sessions', { method: 'POST', body: form });
         record = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(record.error || `The server answered HTTP ${response.status}.`);
     } catch (error) {
@@ -843,7 +843,7 @@ async function uploadAudio() {
     Object.assign(a, { status: 'running', error: '', loaded: 0 });
     const form = new FormData();
     form.append('zip', a.file);
-    const job = send(`/session/${dub.id}/audio`, form, loaded => {
+    const job = send(`session/${dub.id}/audio`, form, loaded => {
         a.loaded = loaded;
         renderDub();
     });
@@ -868,7 +868,7 @@ function uploadVideo(file) {
     dub.upload = { status: 'running', loaded: 0, total: file.size, error: '' };
     const form = new FormData();
     form.append('video', file);
-    const job = send(`/session/${dub.id}/video`, form, (loaded, total) => {
+    const job = send(`session/${dub.id}/video`, form, (loaded, total) => {
         Object.assign(dub.upload, { loaded, total });
         renderDub();
     });
@@ -894,14 +894,14 @@ async function sendStem() {
         if (stem.choice.file) {
             const form = new FormData();
             form.append('stem', stem.choice.file);
-            const job = send(`/session/${dub.id}/stem`, form, (loaded, total) => {
+            const job = send(`session/${dub.id}/stem`, form, (loaded, total) => {
                 Object.assign(stem, { loaded, total });
                 renderDub();
             });
             dub.stemXhr = job.xhr;
             await job.promise;
         } else {
-            await postJson(`/session/${dub.id}/stem`, { drive_id: stem.choice.drive.id });
+            await postJson(`session/${dub.id}/stem`, { drive_id: stem.choice.drive.id });
         }
         if (state.dub !== dub) return;
         stem.status = 'done';
@@ -922,7 +922,7 @@ async function poll() {
     const dub = state.dub;
     if (!dub) return;
     try {
-        const response = await fetch(`/session/${dub.id}`, { cache: 'no-store' });
+        const response = await fetch(`session/${dub.id}`, { cache: 'no-store' });
         if (response.status === 404) { backToUpload('This session no longer exists on the server. Start again.'); return; }
         if (response.ok && state.dub === dub) dub.record = await response.json();
     } catch (_) { /* transient: keep polling */ }
@@ -940,7 +940,7 @@ function maybeOpenReview() {
     stopPolling();
     state.dub = null;
     // Re-read so the record includes both the audio and the video.
-    fetch(`/session/${dub.id}`, { cache: 'no-store' }).then(r => r.json()).then(openReview);
+    fetch(`session/${dub.id}`, { cache: 'no-store' }).then(r => r.json()).then(openReview);
     return true;
 }
 
@@ -1031,7 +1031,7 @@ $('dub-retry').addEventListener('click', async () => {
     }
     $('dub-retry').disabled = true;
     try {
-        const response = await fetch(`/session/${dub.id}/retry`, { method: 'POST' });
+        const response = await fetch(`session/${dub.id}/retry`, { method: 'POST' });
         const body = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(body.error || `HTTP ${response.status}`);
         dub.record = body;
@@ -1159,7 +1159,7 @@ async function openReview(session) {
     // AD tracks are for listening: no line editing, line speed or export.
     $('export-btn').hidden = uploaded;
     $('line-speed-box').hidden = uploaded;
-    $('download-audio').href = `/session/${session.session_id}/audio.wav`;
+    $('download-audio').href = `session/${session.session_id}/audio.wav`;
     state.cuts = session.cuts || { points: [], deleted: [] };
     state.history = { undo: [], redo: [] };
     updateUndoButtons();
@@ -1332,7 +1332,7 @@ async function postLine(url, payload) {
 
 async function regenerateLine(row, text) {
     const session = state.session;
-    const body = await postLine(`/session/${session.session_id}/lines/${row}`, { text });
+    const body = await postLine(`session/${session.session_id}/lines/${row}`, { text });
     if (state.session === session) await applyLineChange(body, row, 'regenerated');
 }
 
@@ -1453,7 +1453,7 @@ async function applyLineSpeed() {
     $('line-speed').disabled = true;
     $('line-speed-value').textContent = 'Applying…';
     try {
-        const body = await postLine(`/session/${session.session_id}/lines/${line.row}/speed`, { speed: value });
+        const body = await postLine(`session/${session.session_id}/lines/${line.row}/speed`, { speed: value });
         if (state.session !== session) return;
         speedBusy = false;
         await applyLineChange(body, line.row, value === line.fit_speed
@@ -1611,7 +1611,7 @@ function saveCuts() {
     cutsTimer = 0;
     const session = state.session;
     if (!session) return Promise.resolve();
-    cutsSaving = postJson(`/session/${session.session_id}/cuts`, state.cuts)
+    cutsSaving = postJson(`session/${session.session_id}/cuts`, state.cuts)
         .then(body => { if (state.session === session) session.cuts = body.cuts; })
         .catch(error => toast(`Cuts not saved: ${error.message}`))
         .finally(() => { cutsSaving = null; });
@@ -1647,7 +1647,7 @@ function handleStem(stem) {
         const session = state.session;
         stemPoll = setTimeout(async () => {
             try {
-                const record = await (await fetch(`/session/${session.session_id}`, { cache: 'no-store' })).json();
+                const record = await (await fetch(`session/${session.session_id}`, { cache: 'no-store' })).json();
                 if (state.session === session) handleStem(record.stem);
             } catch (_) { if (state.session === session) handleStem(stem); }
         }, 1500);
@@ -1690,11 +1690,11 @@ async function addStemInReview(choice) {
         if (choice.file) {
             const form = new FormData();
             form.append('stem', choice.file);
-            record = await send(`/session/${session.session_id}/stem`, form, (done, total) => {
+            record = await send(`session/${session.session_id}/stem`, form, (done, total) => {
                 if (state.session === session) state.lanes.setStem({ status: 'converting', name, playable: false, progress: { phase: 'uploading', done, total } });
             }).promise;
         } else {
-            record = await postJson(`/session/${session.session_id}/stem`, { drive_id: choice.drive.id });
+            record = await postJson(`session/${session.session_id}/stem`, { drive_id: choice.drive.id });
         }
         if (state.session === session) handleStem(record.stem);
     } catch (error) {
@@ -1713,7 +1713,7 @@ async function removeStem() {
         return;
     }
     try {
-        if (session.stem) await fetch(`/session/${session.session_id}/stem`, { method: 'DELETE' });
+        if (session.stem) await fetch(`session/${session.session_id}/stem`, { method: 'DELETE' });
     } catch (_) { /* the lane goes either way */ }
     if (state.session !== session) return;
     const index = state.player.tracks.findIndex(t => t.stem);
@@ -1822,7 +1822,7 @@ function openExport() {
         item('qc_changes.csv', changed
             ? `${plural(changed, 'line')} changed in review${sped ? `, ${sped} with a new line speed` : ''}`
             : 'No changes made in review'));
-    $('export-download').href = `/session/${session.session_id}/export`;
+    $('export-download').href = `session/${session.session_id}/export`;
     if (state.player) state.player.pause();
     $('export-dialog').showModal();
 }
@@ -1969,7 +1969,7 @@ if (new URLSearchParams(location.search).has('debug')) window.__state = state;
     try { id = sessionStorage.getItem('qc-session'); } catch (_) { /* optional */ }
     if (!id) return;
     try {
-        const response = await fetch(`/session/${id}`, { cache: 'no-store' });
+        const response = await fetch(`session/${id}`, { cache: 'no-store' });
         const record = response.ok ? await response.json() : null;
         if (!record) sessionStorage.removeItem('qc-session');
         else if (record.ready) openReview(record);
