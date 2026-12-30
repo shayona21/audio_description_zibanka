@@ -870,7 +870,7 @@
             if (!confirm("Stop this job? Lines generated so far will be discarded.")) return;
             stopBtn.disabled = true;
             stopBtn.textContent = "Stopping…";
-            fetch("/stop/" + activeJobId, { method: "POST" })
+            fetch("stop/" + activeJobId, { method: "POST" })
                 .then(response => response.json().then(data => ({ ok: response.ok, data })))
                 .then(({ ok, data }) => {
                     if (!ok) throw new Error(data.error || "Could not stop the job");
@@ -989,7 +989,7 @@
             formData.append("language", languageSelect.value);
             formData.append("speed", speedDial.value);
 
-            fetch("/upload", { method: "POST", body: formData })
+            fetch("upload", { method: "POST", body: formData })
                 .then(response => response.json().then(data => ({ ok: response.ok, data })))
                 .then(({ ok, data }) => {
                     if (!ok || data.error) throw new Error(data.error || "Upload failed");
@@ -1003,7 +1003,7 @@
         }
 
         function pollStatus(jobId) {
-            fetch("/status/" + jobId)
+            fetch("status/" + jobId)
                 .then(response => response.json().then(data => ({ ok: response.ok, data })))
                 .then(({ ok, data }) => {
                     if (!ok || data.error && data.status !== "error") {
@@ -1029,7 +1029,7 @@
                         showStopButton(false);
                         setProgress(100);
                         downloadSection.style.display = "block";
-                        document.getElementById("download-link").href = "/download/" + jobId;
+                        document.getElementById("download-link").href = "download/" + jobId;
                         outputFileName.textContent = data.download_name;
                         if (data.drive_link) {
                             driveLink.href = data.drive_link;
