@@ -12,22 +12,75 @@
  *     AudioContext.getOutputTimestamp) with the video's media clock (from
  *     requestVideoFrameCallback). If the smoothed difference exceeds one frame we restart the
  *     sources at the right offset, behind a 10 ms fade so the correction does not click.
+ *
+ * The dub tracks play as the edit says (edit_model.js): each piece is its own buffer source,
+ * started at its place on the timeline, from the track as built or from a re-timed render, with a
+ * 5 ms fade at edges the scissor made. Pieces are scheduled a few seconds ahead as playback runs,
+ * so an hour-long episode with thousands of pieces costs no more than a short one. The loudness
+ * adjustment (Normalize) is one gain on the dub tracks; the vocal stem is never changed.
+ * renderOffline() plays the same schedule into an OfflineAudioContext: the browser tests compare
+ * it with the server's download, sample for sample.
  */
+
+import { FADE_MS, endOf, fadeBreakpoints, fadeGain, length } from './edit_model.js';
 
 const LEAD = 0.03;                 // seconds of scheduling headroom for each (re)start
 const FADE = 0.01;                 // fade time for starts, stops and resyncs
 const DRIFT_SMOOTHING = 0.15;      // EMA weight of each new drift sample
 const SETTLE = 0.4;                // ignore drift right after a (re)start while clocks settle
-const CUT_FADE = 0.005;            // fade into and out of a piece deleted with the scissor tool
+const AHEAD = 8;                   // seconds of pieces scheduled ahead of the playhead...
+const REFILL = 4;                  // ...topped up when less than this is left
+const PUMP_MS = 250;               // how often to top up (timers keep running in background tabs)
 
-/** Merge touching ranges (seconds), sorted. */
-function mergeRanges(ranges) {
-    const out = [];
-    for (const [a, b] of [...ranges].sort((x, y) => x[0] - y[0])) {
-        if (out.length && a <= out[out.length - 1][1] + 2 * CUT_FADE) out[out.length - 1][1] = Math.max(out[out.length - 1][1], b);
-        else out.push([a, b]);
+export const dbToGain = db => Math.pow(10, (db || 0) / 20);
+
+/**
+ * Schedule one piece on `ctx` into `dest`: it starts playing at context time `pieceStart` (which
+ * may be in the past: the part already gone is skipped), never before `earliest`. `rate` is the
+ * edit's sample rate (what piece positions count in). Returns the source, or null.
+ */
+function schedulePiece(ctx, dest, buffer, piece, rate, pieceStart, earliest) {
+    if (!buffer) return null;
+    const total = length(piece) / rate;
+    const startAt = Math.max(pieceStart, earliest);
+    const skip = startAt - pieceStart;
+    if (skip >= total - 1e-6) return null;
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    let out = dest;
+    if (piece.fade_in || piece.fade_out) {
+        // The server's fade: gain n/F in, (L - n)/F out, drawn with linear ramps between breakpoints.
+        const gain = ctx.createGain();
+        const size = length(piece);
+        const F = Math.max(1, Math.round(FADE_MS * rate / 1000));
+        const n0 = skip * rate;
+        const g = gain.gain;
+        g.setValueAtTime(fadeGain(n0, size, F, piece.fade_in, piece.fade_out), startAt);
+        for (const n of fadeBreakpoints(size, F, piece.fade_in, piece.fade_out)) {
+            if (n > n0) g.linearRampToValueAtTime(fadeGain(n, size, F, piece.fade_in, piece.fade_out), pieceStart + n / rate);
+        }
+        gain.connect(dest);
+        out = gain;
     }
-    return out;
+    source.connect(out);
+    source.start(startAt, piece.start / rate + skip, total - skip);
+    source.onended = () => { source._done = true; source.disconnect(); if (out !== dest) out.disconnect(); };
+    return source;
+}
+
+/** Pieces of a track sorted by start, for quick window lookups. */
+function indexPieces(list) {
+    return [...list].sort((a, b) => a.at - b.at);
+}
+
+/** First index in `sorted` whose piece starts at or after `sample`. */
+function firstFrom(sorted, sample) {
+    let lo = 0, hi = sorted.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (sorted[mid].at < sample) lo = mid + 1; else hi = mid;
+    }
+    return lo;
 }
 
 export class MultitrackPlayer extends EventTarget {
@@ -45,6 +98,12 @@ export class MultitrackPlayer extends EventTarget {
         this.bus = this.ctx.createGain();   // transport fades live here, user volume on master
         this.bus.gain.value = 0;
         this.bus.connect(this.master).connect(this.ctx.destination);
+        this.editGain = this.ctx.createGain();   // the loudness adjustment: dub tracks only
+        this.editGain.connect(this.bus);
+        this.edit = null;                  // the edit (edit_model.js); null plays the tracks whole
+        this.sorted = {};                  // track key -> its pieces by start
+        this.renders = new Map();          // render id -> AudioBuffer
+        this.scheduledUntil = 0;           // timeline seconds scheduled so far (pieces started before it)
         this.tracks = [];
         this.sources = [];
         this.anchor = null;               // { when, offset }: source position `offset` at ctx time `when`
@@ -54,12 +113,14 @@ export class MultitrackPlayer extends EventTarget {
         this.ready = false;
         this.stopAt = null;               // auto-pause point for playRange()
         this._raf = 0;
+        this._pump = setInterval(() => this._refill(), PUMP_MS);
         this._bindVideo();
     }
 
     /* ---------------- loading ---------------- */
 
-    /** Fetch and decode every track. `onProgress(fraction)` reports bytes downloaded. */
+    /** Fetch and decode every track. `onProgress(fraction)` reports bytes downloaded. Each track's
+     * `key` (its index, as a string) names its pieces in the edit. */
     async load(trackList, onProgress = () => {}) {
         const totals = trackList.map(() => 0);
         const loaded = trackList.map(() => 0);
@@ -85,18 +146,42 @@ export class MultitrackPlayer extends EventTarget {
             for (const chunk of chunks) { bytes.set(chunk, pos); pos += chunk.length; }
             return this.ctx.decodeAudioData(bytes.buffer);
         }));
-        this.tracks = buffers.map((buffer, i) => this._track(buffer, trackList[i].character));
+        this.tracks = buffers.map((buffer, i) => this._track(buffer, trackList[i].character,
+                                                             { key: String(trackList[i].index ?? i) }));
         this.ready = true;
         this._applyGains(true);
         if (!this.video.paused) this._start();
     }
 
-    /** One track's chain: source -> cut (silences deleted pieces) -> gain (mute, solo, volume) -> bus. */
+    /** One track's chain: sources -> gain (mute, solo, volume) -> the loudness adjustment (dub
+     * tracks) -> bus. */
     _track(buffer, character, extra = {}) {
         const gain = this.ctx.createGain();
-        const cut = this.ctx.createGain();
-        cut.connect(gain).connect(this.bus);
-        return { buffer, gain, cut, deleted: [], volume: 1, muted: false, solo: false, character, ...extra };
+        gain.connect(extra.stem ? this.bus : this.editGain);
+        return { buffer, gain, volume: 1, muted: false, solo: false, character, key: null, ...extra };
+    }
+
+    /** Fetch and decode a re-timed piece's audio (once: a render never changes). */
+    async loadRender(id, url) {
+        if (this.renders.has(id)) return this.renders.get(id);
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(`Could not load the re-timed audio (HTTP ${response.status}).`);
+        const buffer = await this.ctx.decodeAudioData(await response.arrayBuffer());
+        this.renders.set(id, buffer);
+        return buffer;
+    }
+
+    /** Play the dub tracks as `edit` says from now on (renders it uses must be loaded first). */
+    setEdit(edit) {
+        this.edit = edit;
+        this.sorted = {};
+        if (edit) for (const [key, list] of Object.entries(edit.tracks)) this.sorted[key] = indexPieces(list);
+        this.setEditGain(edit ? edit.gain_db : 0);
+        if (this.playing) this._start();          // reschedule from here, behind a 10 ms fade
+    }
+
+    setEditGain(db) {
+        this.editGain.gain.setTargetAtTime(dbToGain(db), this.ctx.currentTime, 0.015);
     }
 
     /** Add a track while the review runs (the original vocal stem). Returns its index. */
@@ -132,15 +217,6 @@ export class MultitrackPlayer extends EventTarget {
         this._emitMix();
     }
 
-    /**
-     * The pieces of each track deleted with the scissor tool (seconds), heard as silence.
-     * `ranges[i]` belongs to track i; tracks not listed play whole.
-     */
-    setDeleted(ranges) {
-        this.tracks.forEach((track, i) => { track.deleted = mergeRanges(ranges[i] || []); });
-        if (this.playing) this._start();          // reschedule the silences from here
-    }
-
     /** Swap in rebuilt tracks after a line is regenerated, without interrupting the review. */
     async replaceTracks(list) {
         const decoded = await Promise.all(list.map(async ({ index, url }) => {
@@ -155,7 +231,8 @@ export class MultitrackPlayer extends EventTarget {
     /* ---------------- transport (delegates to the video) ---------------- */
 
     get duration() {
-        const audio = Math.max(0, ...this.tracks.map(t => t.buffer.duration));
+        const edited = this.edit ? Math.max(0, ...Object.values(this.sorted).flatMap(list => list.map(endOf))) / this.edit.rate : 0;
+        const audio = Math.max(edited, ...this.tracks.map(t => t.buffer.duration));
         return Number.isFinite(this.video.duration) ? Math.max(this.video.duration, audio) : audio;
     }
 
@@ -258,16 +335,20 @@ export class MultitrackPlayer extends EventTarget {
         const when = ctx.currentTime + LEAD;
         // Position the audio so the sample heard at `when + latency` matches the frame shown then.
         const offset = this.video.currentTime + LEAD + this.outputLatency;
-        this.sources = this.tracks.map(track => {
-            if (offset >= track.buffer.duration) return null;
+        this.anchor = { when, offset };
+        this.sources = [];
+        for (const track of this.tracks) {
+            if (this.edit && !track.stem && this.sorted[track.key]) continue;   // pieces, below
+            if (offset >= track.buffer.duration) continue;
             const source = ctx.createBufferSource();
             source.buffer = track.buffer;
-            source.connect(track.cut);
-            this._scheduleCuts(track, when, offset);
+            source.connect(track.gain);
             source.start(when, offset);
-            return source;
-        });
-        this.anchor = { when, offset };
+            source.onended = () => { source._done = true; source.disconnect(); };
+            this.sources.push(source);
+        }
+        this.scheduledUntil = offset;
+        this._schedulePieces(offset, offset + AHEAD, true);
         this.startedAt = performance.now();
         this.drift = 0;
         const g = this.bus.gain;
@@ -277,23 +358,39 @@ export class MultitrackPlayer extends EventTarget {
         this._emit('state');
     }
 
-    /** Silence the track's deleted pieces from source position `offset`, which plays at ctx time `when`. */
-    _scheduleCuts(track, when, offset) {
-        const g = track.cut.gain;
-        const now = this.ctx.currentTime;
-        g.cancelScheduledValues(0);
-        const inside = track.deleted.some(([a, b]) => offset >= a && offset < b);
-        g.setValueAtTime(inside ? 0 : 1, now);
-        for (const [a, b] of track.deleted) {
-            if (b <= offset) continue;
-            const ta = when + (a - offset);
-            const tb = when + (b - offset);
-            if (a > offset) {
-                g.setValueAtTime(1, Math.max(now, ta - CUT_FADE));
-                g.linearRampToValueAtTime(0, Math.max(now, ta));
+    /**
+     * Start the pieces that begin in [from, to) timeline seconds (`first`: also those already
+     * playing at `from`), each at its place against the current anchor.
+     */
+    _schedulePieces(from, to, first) {
+        if (!this.edit || !this.anchor) return;
+        const { when, offset } = this.anchor;
+        const rate = this.edit.rate;
+        const earliest = this.ctx.currentTime + 0.005;
+        for (const track of this.tracks) {
+            const sorted = !track.stem && this.sorted[track.key];
+            if (!sorted) continue;
+            // Pieces are apart on a track, so only the one before `from` can still be playing.
+            let i = firstFrom(sorted, Math.ceil(from * rate));
+            if (first && i > 0 && endOf(sorted[i - 1]) > from * rate) i -= 1;
+            for (; i < sorted.length && sorted[i].at < to * rate; i++) {
+                const piece = sorted[i];
+                const buffer = piece.src === 'track' ? track.buffer : this.renders.get(piece.src);
+                const source = schedulePiece(this.ctx, track.gain, buffer, piece, rate,
+                                             when + (piece.at / rate - offset), Math.max(when, earliest));
+                if (source) this.sources.push(source);
             }
-            g.setValueAtTime(0, Math.max(now, tb));
-            g.linearRampToValueAtTime(1, Math.max(now, tb) + CUT_FADE);
+        }
+        this.scheduledUntil = to;
+    }
+
+    /** Keep AHEAD seconds of pieces scheduled while playing. */
+    _refill() {
+        if (!this.anchor || !this.playing || !this.edit) return;
+        const now = this.anchor.offset + (this.ctx.currentTime - this.anchor.when);
+        if (this.scheduledUntil - now < REFILL) {
+            this.sources = this.sources.filter(s => !s._done);
+            this._schedulePieces(this.scheduledUntil, now + AHEAD, false);
         }
     }
 
@@ -307,7 +404,6 @@ export class MultitrackPlayer extends EventTarget {
         for (const source of this.sources) {
             if (!source) continue;
             try { source.stop(now + FADE + (quick ? 0 : 0.002)); } catch (_) { /* already stopped */ }
-            source.onended = () => source.disconnect();
         }
         this.sources = [];
         this.anchor = null;
@@ -372,7 +468,29 @@ export class MultitrackPlayer extends EventTarget {
     _emit(type, detail = {}) { this.dispatchEvent(new CustomEvent(type, { detail })); }
     _emitMix() { this._emit('mix'); }
 
+    /**
+     * The dub tracks as `edit` plays them, rendered offline: a Float32Array of `frames` samples at
+     * `rate`, every track mixed (volume 1, nothing muted) with the loudness adjustment. `buffers`
+     * maps a track key to its AudioBuffer, `renders` a render id to its AudioBuffer.
+     */
+    static async renderOffline({ edit, buffers, renders, frames }) {
+        const rate = edit.rate;
+        const ctx = new OfflineAudioContext(1, frames, rate);
+        const gain = ctx.createGain();
+        gain.gain.value = dbToGain(edit.gain_db);
+        gain.connect(ctx.destination);
+        for (const [key, list] of Object.entries(edit.tracks)) {
+            for (const piece of list) {
+                const buffer = piece.src === 'track' ? buffers[key] : renders.get(piece.src);
+                schedulePiece(ctx, gain, buffer, piece, rate, piece.at / rate, 0);
+            }
+        }
+        const out = await ctx.startRendering();
+        return out.getChannelData(0);
+    }
+
     destroy() {
+        clearInterval(this._pump);
         this._destroyed = true;
         this._listeners.abort();
         cancelAnimationFrame(this._raf);

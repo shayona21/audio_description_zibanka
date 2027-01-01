@@ -53,7 +53,8 @@ Where the other tools' output is found: `AD_V2_RUNTIME_DIR` (default: this check
 and `AD_TOOL_OUTPUT_DIR` (default: this checkout's `output/` if it exists, else
 `../text_to_audio/output`, which is where the AD tool runs on zibanka-server).
 
-FFmpeg must be installed on the server: AD tracks are converted with it, and line speed uses it.
+FFmpeg must be installed on the server: AD tracks are converted with it, the Speed tool re-times
+pieces with it, and Normalize measures loudness with it.
 
 The ElevenLabs key is read from `quality_check/.env`, or from `v2/.env` if this app's own key is empty.
 
@@ -159,8 +160,8 @@ The first worksheet is read, at the frame rate picked in the script card (25 fps
   counted in the summary.
 
 Without a script, the lanes and player work as usual, but the script panel is empty and there are no
-subtitles. AD tracks are for checking only: editing, line speed and export are hidden, and the
-server refuses them (409).
+subtitles. AD tracks can be cut, moved, re-timed and normalized like a dub and downloaded as one
+WAV; the script lines can't be re-dubbed and there is no export (the server refuses both, 409).
 
 ## Script panel and subtitles (Block 4)
 
@@ -188,23 +189,46 @@ server refuses them (409).
 - Edits are saved with the session (`edits` in `session.json`, script wording kept as `original`)
   and survive a page reload; the uploaded Excel is never modified. Export (Block 6) writes them out.
 
-## Line speed
+## Editing the audio: move, scissor, delete, speed, normalize
 
-Every line starts at its **fit speed**: pass 2's speed (spoken length / slot, 0.80x to 1.20x, 1.00x
-within 2% of the slot, and 1.00x for lines marked for manual review), from FFmpeg here or from AD
-Tool V2's report. Lines not at 1.00x show a green badge
-such as `1.30x`.
+The waveform tools start with the edit tools. Hover any of them for its name and what it does.
+None of them changes the tracks on disk: the review keeps an **edit** (`snippets.py` on the server,
+`static/edit_model.js` in the page), a list of pieces of audio per track, each saying which audio it
+plays and where. The page plays the edit, and **Download audio** and **Export episode** render the
+same edit, sample for sample (the browser tests check the page against the download).
 
-Next to Video sound and Dub sound, **Line speed** sets the speed of the line selected in the script,
-from 0.80x to 1.20x (pitch preserved, FFmpeg). Speeds are always relative to the line's take
-(before any speed change), so changes never stack: 1.00x is the natural take
-and the fit speed gives the pass 2 clip back exactly. The line keeps its start time; only that character's track is rebuilt and no
-ElevenLabs request is made. A speed set in review shows a blue badge. Regenerating a line gives a
-new take at its own fit speed.
-
-Beside the slider, **Suggested speed** shows the selected line's fit speed, computed on the server
-from the take's spoken length. It is shown in amber when even the 0.80x or 1.20x limit does not make
-the line fit. It never changes the audio; the reviewer decides whether to use the slider.
+- **Pieces.** When a review opens, each line's audio is one piece, found to the exact sample in the
+  track (not from the line's timings, which are rounded to whole milliseconds), so cutting at an
+  edge can never leave a sliver behind. On a lane without a script, each stretch of sound is a piece.
+- **Move** (arrow). Click a piece to select it; click it again to pick it up. It turns see-through and
+  follows the pointer along its lane, with no button held. Click to drop it. Where another piece is
+  in the way it goes to the nearest gap that fits (a green outline shows where, before you click);
+  when no gap is long enough it stays in hand and says so. Right-click (or a click outside the lanes)
+  puts it back. Near another piece's edge it snaps so the two touch exactly. A moved line's slot
+  (TCR IN to OUT) moves with it, with a dashed outline where it was.
+- **Scissor.** Click a piece to cut it in two; both sides fade over 5 ms so the cut never clicks.
+  Within 8 pixels of an edge (never more than 0.15 s, never less than 20 ms) the cut line snaps to the
+  exact start or end and turns pink, and a click there cuts nothing.
+- **Delete** (bin), or right-click a piece. The piece is gone from the lanes, the player, the download
+  and the export. Right-click also plays a piece, selects it, opens its speed, or removes a cut.
+- **Speed.** Type 0.5 to 2.0 and Apply. It changes the selected piece only (or the selected line,
+  when its audio is one piece), from where it starts, with the pitch kept (FFmpeg `atempo`). 1.0 is
+  the audio as built. A new speed is always made from the original audio, never from an earlier
+  speed: a whole dubbed line from its ElevenLabs take at its fit speed times the new one, anything
+  else from the track as built. If the new length would run into the next piece the page says how
+  much room there is and changes nothing. For a line past its TCR OUT it suggests the speed that fits.
+- **Normalize** (circle). Measures the integrated loudness (LUFS, ITU-R BS.1770, FFmpeg `ebur128`)
+  of the tracks as edited and of the video's sound (or of the original vocal stem, when one is added:
+  dialogue against dialogue), and sets one adjustment for every track, held back so the loudest
+  moment stays under −1 dBTP. The dB shows on the button. The vocal stem is never changed.
+- **Undo / Redo** (and Ctrl + Z, Ctrl + Shift + Z) cover every cut, delete, move, speed and
+  loudness change.
+- The edit is saved with the session a moment after each change, and always before a download,
+  an export or a re-dub.
+- **Re-dubbing a line** keeps every other change. A line that was moved keeps its moved place
+  (the new take starts as far from its slot as the old one did); a new speed on it is dropped, as
+  the take is new. The undo history starts again after a re-dub.
+- Sessions made before this keep their scissor cuts: they become pieces when the review opens.
 
 ## Export (Block 6)
 
@@ -213,11 +237,11 @@ the line fit. It never changes the audio; the reviewer decides whether to use th
 
 | File | Contents |
 | --- | --- |
-| `ep<ep>_<character>.wav` | One per character, exactly as heard in the review (edits and line speeds included) |
-| `ep<ep>_timeline.csv` | AD version 2's combined timeline, recomputed for the reviewed audio |
-| `processing_report.csv` | AD version 2's report columns: `pass1_` is V2's first take (imported runs) or the take generated here, `pass1_5_` the line's take, `pass2_speed` and `pass2_` the audio as reviewed |
-| `<script>_qc.xlsx` | The workbook (uploaded, or the run's `script.xlsx`) with changed lines written into TARGET DIALOGUE: Gemini's rewrites and the reviewer's edits. Changed cells are highlighted and carry a note with the script wording (and "Rewritten by Gemini", or any speed set in review). Nothing else in the workbook changes. |
-| `qc_changes.csv` | One row per changed line: Excel row, character, TCR IN, changed by (Gemini or reviewer), script wording, final wording, line speed set in review (empty if only the words changed) |
+| `ep<ep>_<character>.wav` | One per character, exactly as heard in the review: pieces cut, moved, deleted and re-timed, and the Normalize adjustment |
+| `ep<ep>_timeline.csv` | AD version 2's combined timeline with every line where it now plays; deleted lines are left out |
+| `processing_report.csv` | AD version 2's report columns: `pass1_` is V2's first take (imported runs) or the take generated here, `pass1_5_` the line's take, `pass2_speed` and `pass2_` the audio as reviewed. A moved line's `start_TCR` / `end_TCR` move with it; `adjusted_*_TCR` is where its audio plays. A deleted line has status `DELETED`. The note says what the review did (moved, cut, deleted). |
+| `<script>_qc.xlsx` | The workbook (uploaded, or the run's `script.xlsx`) with the review written in: edited text in TARGET DIALOGUE (Gemini's rewrites and the reviewer's), new TCR IN and TCR OUT for moved lines. Changed cells are highlighted (deleted lines in red) and carry a note: the script wording, "Rewritten by Gemini", the speed, the move with the old TCRs, a cut or a delete. Nothing else in the workbook changes. |
+| `qc_changes.csv` | One row per changed line: Excel row, character, TCR IN, changed by (Gemini or reviewer, and what the reviewer did), script wording, final wording, line speed, new TCR IN and OUT, and the kinds of change (text, moved, speed, cut, deleted) |
 
 The session stays open after exporting, so the reviewer can keep working and export again.
 
@@ -226,35 +250,21 @@ The session stays open after exporting, so the reviewer can keep working and exp
 Laid out like Subtitle Edit: the video and the script on top, the transport, then the waveform
 across the whole width, filling the rest of the screen.
 
-- **Video size.** The video opens at 4/10 of the window's width, as tall as a 16:9 frame of that
-  width. Drag the handle between the video and the script (or focus it and use ← / →) to make it
-  anything from 2/10 to 7/10; double-click the handle to go back to 4/10. Any video shape plays
-  inside the frame without cropping.
+- **Resizing.** Every part can be resized, and each handle goes back to its default on double-click:
+  - between the video and the script: the video's share of the width, 15% to 80% (or focus it and
+    use ← / →);
+  - under the video and script: how tall that row is; the lanes take the rest (or ↑ / ↓);
+  - the bottom edge of any lane's name, or the **Lanes** slider: every lane's height.
+  Any video shape plays inside its frame without cropping.
 - **Zoom.** The waveform shows from 5 minutes down to 6 seconds across its width: the slider, the
   − / + buttons, the − / + keys, or Ctrl + mouse wheel (around the pointer). **Fit line** (Z) fits
   the selected line. Zoomed in to about 20 seconds or less, the waveform is drawn from the decoded
   samples, not the 10 ms peaks, so it stays sharp down to single frames.
-- **Moving around.** While playing, the waveform rolls with the playhead (kept 3/10 in). Shift +
-  wheel, a sideways swipe, or the thin bar above the ruler (the whole episode, with the part on
-  screen outlined) moves the view; Play brings it back to the playhead.
-- **Lane height.** Compact, Tall (the default) or Extra tall.
-- **Saved.** Video size, zoom and lane height are kept in this browser for next time.
-
-## Scissor: split and delete
-
-**Scissor** (C) turns the pointer into a cut mark. Click inside a line's audio to split it there
-(on a lane with no script, inside any stretch of sound). Right-click any piece for **Delete this
-piece**, **Restore this piece**, **Play this piece**, or to remove the split either side. Ctrl+Z
-and Ctrl+Shift+Z undo and redo.
-
-- Nothing is cut from the tracks on disk. The review plays deleted pieces as silence (5 ms fades,
-  no clicks), and they are silenced the same way in what leaves the review:
-  - **Download audio**: every track mixed into one WAV (`<title>_qc.wav`, 24 kHz mono), with the
-    deleted pieces silent. The vocal stem is never in it. Works for AD and Dubbing reviews.
-  - **Export episode** (Dubbing reviews): the character tracks in the ZIP carry the cuts.
-- Cuts are saved with the session (`POST /session/<id>/cuts`), so they survive a reload.
-- Regenerating a line or changing its speed drops the cuts on that line's audio (and on lines it
-  moved), because the old cut points would land in the wrong place.
+- **Moving around.** While playing, the lanes scroll by themselves with the playhead (kept 3/10 in).
+  Shift + wheel, a sideways swipe, or the thin bar above the ruler (the whole episode, with the part
+  on screen outlined) moves the view; it follows the playhead again 3 seconds later, or at once on
+  Play. **Follow** in the waveform tools turns the scrolling off and on.
+- **Saved.** Sizes, zoom, lane height and Follow are kept in this browser for next time.
 
 ## Original vocal stem
 
@@ -266,7 +276,7 @@ tools). Either way: upload the file, or pick it from Google Drive.
   the other lanes. While that runs, the lane says so; the review is usable meanwhile.
 - It plays as the last lane, **Vocal stem**, with mute, solo and volume like the rest. Solo it with
   one AD track to hear exactly where they collide. ✕ removes it.
-- It is never in **Download audio** or the export, and the scissor doesn't cut it.
+- It is never in **Download audio** or the export, and the edit tools don't change it.
 - **Replace vocal stem** (the same button, once a stem is in) swaps a wrong stem for the right one.
 
 ### Overlaps with the original dialogue
@@ -275,8 +285,8 @@ As soon as the stem is in, the page finds every place where a track plays over t
 dialogue (`static/overlaps.js`, from the 10 ms waveform peaks the page already has):
 
 - A 10 ms stretch overlaps when the track is louder than about −33 dBFS (as "no audio" uses), the
-  stem is louder than the **Stem level** (−30 dBFS to start), and that piece of the track was not
-  deleted with the scissor. Overlaps less than 0.2 s apart are joined; overlaps shorter than
+  stem is louder than the **Stem level** (−30 dBFS to start), measured on the tracks as edited
+  (moved, re-timed and deleted pieces included). Overlaps less than 0.2 s apart are joined; overlaps shorter than
   0.15 s are ignored (a breath, the tail of a word).
 - Shown as red on the track's lane and on the stem's, red marks in the whole-episode bar, an
   "overlaps 1.0 s" badge on the line, and a count in the header and the waveform tools.
@@ -284,8 +294,8 @@ dialogue (`static/overlaps.js`, from the 10 ms waveform peaks the page already h
   before it, the view zooms to it and its line is selected.
 - **Stem level**: raise it if music bleeding into the stem shows up as overlaps, lower it if quiet
   dialogue is missed. Kept in the browser with the other view settings.
-- It runs again after every split, delete, undo, line change and stem level change, so deleting the
-  colliding piece clears its overlap.
+- It runs again after every edit, undo, line change and stem level change, so moving or deleting
+  the colliding piece clears its overlap.
 - The stem must start at 00:00:00:00 like the video; a stem from a different edit would mark the
   wrong places.
 
@@ -311,8 +321,9 @@ most). Without these settings the Drive list is simply not shown.
   90 MB of browser memory. Long episodes need more: each 24 kHz lane takes about 345 MB per hour,
   so a 106-minute AD review with two overlap tracks and the vocal stem holds about 2.4 GB in the
   browser. That is a lot for one tab: on a machine with little memory, close other heavy tabs first.
-- **Deleted pieces** are silenced by a gain node per track, scheduled whenever the sources start
-  (no copy of the audio is made).
+- **Pieces** are played as the edit says: one source per piece, scheduled 8 seconds ahead as the
+  playhead moves, from the decoded track or from a re-timed render (no copy of a track is made).
+  Normalize is one gain on the dub tracks.
 
 ### Shortcuts
 
@@ -332,7 +343,7 @@ most). Without these settings the Drive list is simply not shown.
 | Z | Zoom to the selected line |
 | C | Scissor on or off (Esc: off) |
 | O / Shift + O | Next or previous overlap with the original dialogue |
-| Ctrl + Z / Ctrl + Shift + Z | Undo or redo a split or delete |
+| Ctrl + Z / Ctrl + Shift + Z | Undo or redo a cut, delete, move, speed or loudness change |
 
 Click or drag anywhere on the lanes to scrub. Ctrl + wheel zooms, Shift + wheel moves along.
 Double-click a volume slider to reset it. The same list is in the review's Summary and help tab.

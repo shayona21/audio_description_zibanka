@@ -16,6 +16,7 @@ from quality_check.app import create_app
 from quality_check.tests.helpers import (ONE_EPISODE, SECOND_EPISODE, dub_zip, fake_voice, have_pydub,
                                          no_rewrite, workbook_bytes)
 from v2.audio_speed import measure, pass2_speed
+from quality_check.tests.edit_helpers import line_pieces, move, retime_line, save
 
 
 def make_client(runtime, synthesize=fake_voice, v2_runtime=None, ad_output=None):
@@ -326,66 +327,88 @@ class DubbingTests(unittest.TestCase):
         self.assertEqual(self.regenerate(client, sid, 2, "x" * 1501).status_code, 400)
         self.assertEqual(self.regenerate(client, sid, 99, "Hi").status_code, 404)
 
-    # -- line speed ----------------------------------------------------------------------------
-    def speed(self, client, sid, row, value):
-        return client.post(f"/session/{sid}/lines/{row}/speed", json={"speed": value})
+    # -- speed (re-timed pieces) -------------------------------------------------------------------
+    def render(self, client, sid, **body):
+        return client.post(f"/session/{sid}/renders", json=body)
 
-    def test_line_speed_from_the_take_keeps_the_start_and_restores_exactly(self):
+    def test_whole_line_speed_comes_from_its_take_and_never_stacks(self):
         client, sid, record = self.dubbed()
         folder = self.runtime / sid
-        take = (folder / "clips" / "3.take.wav").read_bytes()
-        fitted = (folder / "clips" / "3.wav").read_bytes()
-        kuhu_before = self.track_bytes(sid, 0)
-        before = {l["row"]: l for l in record["audio"]["lines"]}
-        self.assertEqual(before[3]["fit_speed"], 1.0)                 # beyond the limits: left at 1.0x
-        natural = natural_ms(before[3]["text"])
+        tracks_before = [self.track_bytes(sid, i) for i in (0, 1)]
+        natural = natural_ms(next(l["text"] for l in record["audio"]["lines"] if l["row"] == 3))
         self.calls.clear()
 
-        body = self.speed(client, sid, 3, 1.2).get_json()
-        self.assertEqual(self.calls, [])                              # no ElevenLabs request
-        self.assertEqual(body["changed_tracks"], [1])                 # AMRITA only
-        self.assertEqual(self.track_bytes(sid, 0), kuhu_before)
-        lines = {l["row"]: l for l in body["audio"]["lines"]}
-        self.assertEqual((lines[3]["line_speed"], lines[3]["speed_set"]), (1.2, True))
-        self.assertEqual(lines[3]["fit_speed"], 1.0)                  # the suggestion stays pass 2's
-        self.assertEqual(lines[3]["audio_start_ms"], before[3]["audio_start_ms"])      # same start
-        self.assertAlmostEqual(lines[3]["audio_end_ms"] - lines[3]["audio_start_ms"], natural / 1.2, delta=30)
-        self.assertLess(lines[6]["audio_start_ms"], before[6]["audio_start_ms"])       # row 6 waits less
-        self.assertEqual([m["row"] for m in body["moved"]], [6])
+        response, _ = retime_line(client, sid, 3, 1.5)
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(self.calls, [])                                       # no ElevenLabs request
+        self.assertEqual([self.track_bytes(sid, i) for i in (0, 1)], tracks_before)   # tracks as built
+        record = client.get(f"/session/{sid}").get_json()
+        (rid, render), = record["renders"].items()
+        self.assertEqual((render["source"], render["speed"], render["track"]), ("take", 1.5, 1))
+        self.assertAlmostEqual(render["frames"] / 24, natural / 1.5, delta=30)        # ms
+        self.assertEqual(client.get(render["url"]).status_code, 200)
+        _key, (piece,) = line_pieces(record["edit"], 3)
+        self.assertEqual((piece["src"], piece["at"]), (rid, record["edit"]["rows"]["1"]["3"][0]))   # same start
 
-        # Changes never stack: speeds are measured from the take. The fit speed (here 1.00x) gives the
-        # take back byte for byte and is no longer a reviewer change.
-        body = self.speed(client, sid, 3, 1.1).get_json()
-        line = next(l for l in body["audio"]["lines"] if l["row"] == 3)
-        self.assertAlmostEqual(line["audio_end_ms"] - line["audio_start_ms"], natural / 1.1, delta=30)
-        body = self.speed(client, sid, 3, 1.0).get_json()
-        self.assertEqual((folder / "clips" / "3.wav").read_bytes(), take)
-        self.assertEqual(take, fitted)
-        # A line pass 2 slowed down (row 6, 0.81x) returns to that exact clip when set back.
-        fitted6 = (folder / "clips" / "6.wav").read_bytes()
-        self.speed(client, sid, 6, 1.0)
-        body = self.speed(client, sid, 6, 0.81).get_json()
-        self.assertEqual((folder / "clips" / "6.wav").read_bytes(), fitted6)
-        self.assertEqual(client.get(f"/session/{sid}").get_json()["line_speeds"], {})
-        self.assertEqual({l["row"]: l["audio_start_ms"] for l in body["audio"]["lines"]},
-                         {r: l["audio_start_ms"] for r, l in before.items()})
+        # A new speed is made from the take again, never from the last render.
+        response, _ = retime_line(client, sid, 3, 0.75)
+        self.assertEqual(response.status_code, 400)            # twice as long as 1.5x: runs into row 6's audio
+        render = self.render(client, sid, track=1, row=3, speed=1.25,
+                             start=record["edit"]["rows"]["1"]["3"][0], end=record["edit"]["rows"]["1"]["3"][1])
+        self.assertAlmostEqual(render.get_json()["render"]["frames"] / 24, natural / 1.25, delta=30)
 
-    def test_regenerating_resets_line_speed(self):
-        client, sid, _record = self.dubbed()
-        self.speed(client, sid, 3, 1.15)
+    def test_a_line_pass_2_slowed_down_is_re_timed_from_its_fit_speed(self):
+        client, sid, record = self.dubbed()
+        natural = natural_ms(next(l["text"] for l in record["audio"]["lines"] if l["row"] == 6))
+        response, _ = retime_line(client, sid, 6, 2.0)   # 2.0x of pass 2's 0.81x
+        self.assertEqual(response.status_code, 200, response.get_json())
+        render = next(iter(client.get(f"/session/{sid}").get_json()["renders"].values()))
+        self.assertAlmostEqual(render["frames"] / 24, natural / (0.81 * 2.0), delta=30)
+
+    def test_part_of_a_line_is_re_timed_from_the_track(self):
+        client, sid, record = self.dubbed()
+        start, end = record["edit"]["rows"]["1"]["3"]
+        mid = (start + end) // 2
+        body = self.render(client, sid, track=1, row=3, start=mid, end=end, speed=2.0).get_json()
+        self.assertEqual(body["render"]["source"], "track")
+        self.assertAlmostEqual(body["render"]["frames"], (end - mid) / 2, delta=24 * 20)
+        self.assertEqual(len(body["peaks"]) > 0, True)
+
+    def test_speed_validation(self):
+        client, sid, record = self.dubbed()
+        start, end = record["edit"]["rows"]["1"]["3"]
+        ok = dict(track=1, row=3, start=start, end=end)
+        self.assertEqual(self.render(client, sid, **ok, speed=0.5).status_code, 201)    # the limits are allowed
+        self.assertEqual(self.render(client, sid, **ok, speed=2.0).status_code, 201)
+        for bad in (dict(ok, speed=2.01), dict(ok, speed=0.49), dict(ok, speed="fast"), dict(ok, speed=1.0),
+                    dict(ok, speed=True), dict(ok, speed=1.2, track=9), dict(ok, speed=1.2, end=10 ** 9),
+                    dict(ok, speed=1.2, start=end, end=start), dict(ok, speed=1.2, start=1.5)):
+            response = self.render(client, sid, **bad)
+            self.assertEqual(response.status_code, 400, bad)
+            self.assertIn("error", response.get_json())
+        self.assertEqual(client.get(f"/session/{sid}/renders/vffffffffffff.wav").status_code, 404)
+        self.assertEqual(client.get(f"/session/{sid}/renders/..%2Fsession.wav").status_code, 404)
+
+    def test_regenerating_a_moved_line_keeps_its_place_and_drops_its_renders(self):
+        client, sid, record = self.dubbed()
+        response, _ = retime_line(client, sid, 3, 1.5)
+        self.assertEqual(response.status_code, 200)
+        edit = client.get(f"/session/{sid}").get_json()["edit"]
+        key, (piece,) = line_pieces(edit, 3)
+        moved_to = piece["at"] - 24000                     # one second earlier: free on AMRITA's track
+        self.assertEqual(save(client, sid, move(edit, key, piece["id"], moved_to)).status_code, 200)
         body = self.regenerate(client, sid, 3, "[Angry] Get out!").get_json()
-        line = next(l for l in body["audio"]["lines"] if l["row"] == 3)
-        self.assertEqual((line["line_speed"], line["speed_set"]), (line["fit_speed"], False))
-        self.assertEqual(client.get(f"/session/{sid}").get_json()["line_speeds"], {})
-
-    def test_line_speed_validation(self):
-        client, sid, _record = self.dubbed()
-        self.assertEqual(self.speed(client, sid, 3, 1.2).status_code, 200)    # the limits are allowed
-        self.assertEqual(self.speed(client, sid, 3, 0.8).status_code, 200)
-        self.assertEqual(self.speed(client, sid, 3, 1.21).status_code, 400)
-        self.assertEqual(self.speed(client, sid, 3, 0.79).status_code, 400)
-        self.assertEqual(self.speed(client, sid, 3, "fast").status_code, 400)
-        self.assertEqual(self.speed(client, sid, 99, 1.1).status_code, 404)
+        self.assertEqual(body["renders"], {})                              # the old take's render is gone
+        self.assertEqual(list((self.runtime / sid / "renders").iterdir()), [])
+        _key, (piece,) = line_pieces(body["edit"], 3)
+        self.assertEqual(piece["src"], "track")
+        natural_start = body["edit"]["rows"]["1"]["3"][0]
+        self.assertEqual(piece["at"], natural_start - 24000)               # still a second early
+        # A save made before the re-dub describes the old tracks: refused, with the latest edit.
+        stale = save(client, sid, edit)
+        self.assertEqual(stale.status_code, 409)
+        self.assertTrue(stale.get_json()["stale"])
+        self.assertEqual(stale.get_json()["edit"]["base"], body["edit"]["base"])
 
     # -- Block 6: export ------------------------------------------------------------------------
     def export(self, client, sid):
@@ -400,13 +423,15 @@ class DubbingTests(unittest.TestCase):
         from openpyxl import load_workbook
         client, sid, _record = self.dubbed()
         self.regenerate(client, sid, 3, "[Angry] Get out!")
-        self.speed(client, sid, 6, 1.1)
+        response, _ = retime_line(client, sid, 6, 1.1)
+        self.assertEqual(response.status_code, 200, response.get_json())
         archive = self.export(client, sid)
         names = sorted(archive.namelist())
         self.assertEqual(names, ["ep1_amrita.wav", "ep1_kuhu.wav", "ep1_timeline.csv",
                                  "processing_report.csv", "qc_changes.csv", "script_qc.xlsx"])
-        # Tracks are exactly what the reviewer heard.
-        self.assertEqual(archive.read("ep1_amrita.wav"), self.track_bytes(sid, 1))
+        # Tracks are exactly what the reviewer heard: KUHU's as built, AMRITA's with row 6 re-timed.
+        self.assertEqual(archive.read("ep1_kuhu.wav"), self.track_bytes(sid, 0))
+        self.assertNotEqual(archive.read("ep1_amrita.wav"), self.track_bytes(sid, 1))
         # V2's report columns, with the reviewed timings.
         import csv
         from v2.exporter import REPORT_FIELDS
@@ -415,7 +440,7 @@ class DubbingTests(unittest.TestCase):
         self.assertEqual(tuple(reader.fieldnames), REPORT_FIELDS)
         self.assertEqual(sorted(report), [2, 3, 4, 5, 6])
         self.assertEqual(report[2]["pass2_speed"], "1.0000000")                   # pass 2's choice
-        self.assertEqual(report[6]["pass2_speed"], "1.1000000")                   # the reviewer's speed
+        self.assertEqual(report[6]["pass2_speed"], "0.89100000")                  # 1.1x of pass 2's 0.81x
         self.assertEqual(report[6]["pass1_audio_duration_ms"], str(natural_ms(ONE_EPISODE[4][6])))  # the take
         self.assertEqual(report[6]["pass1_desired_speed"], "0.81000000")
         self.assertEqual((report[3]["final_dialogue"], report[3]["rewritten"]), ("[Angry] Get out!", "yes"))
@@ -425,14 +450,14 @@ class DubbingTests(unittest.TestCase):
             sheet = load_workbook(io.BytesIO(handle.read())).active
         self.assertEqual(sheet.cell(row=3, column=7).value, "[Angry] Get out!")
         self.assertIn("Script wording: [Angry] You beggar", sheet.cell(row=3, column=7).comment.text)
-        self.assertIn("1.10x", sheet.cell(row=6, column=7).comment.text)
-        self.assertIn("fitted speed was 0.81x", sheet.cell(row=6, column=7).comment.text)
+        self.assertIn("0.89x", sheet.cell(row=6, column=7).comment.text)
+        self.assertIn("1.10x of its fitted 0.81x", sheet.cell(row=6, column=7).comment.text)
         self.assertEqual(sheet.cell(row=2, column=7).value, ONE_EPISODE[0][6])
         self.assertIsNone(sheet.cell(row=2, column=7).comment)
         changes = archive.read("qc_changes.csv").decode("utf-8-sig").splitlines()
         self.assertEqual(len(changes), 3)  # header + row 3 (text) + row 6 (speed)
         self.assertIn("reviewer", changes[1])
-        self.assertIn("1.10x", changes[2])
+        self.assertIn("0.89x", changes[2])
 
     def test_export_without_changes_keeps_the_script_as_is(self):
         from openpyxl import load_workbook
@@ -560,14 +585,13 @@ class ImportTests(unittest.TestCase):
     def test_imported_line_speed_is_measured_from_the_natural_take(self):
         record = self.wait(self.start(self.server_run()).get_json()["session_id"])
         sid = record["session_id"]
-        folder = self.runtime / sid
-        fitted = (folder / "clips" / "6.wav").read_bytes()
         natural = natural_ms(next(l["text"] for l in record["audio"]["lines"] if l["row"] == 6))
-        body = self.client.post(f"/session/{sid}/lines/6/speed", json={"speed": 1.0}).get_json()
-        line = next(l for l in body["audio"]["lines"] if l["row"] == 6)
-        self.assertAlmostEqual(line["audio_end_ms"] - line["audio_start_ms"], natural, delta=40)
-        self.client.post(f"/session/{sid}/lines/6/speed", json={"speed": 0.81})
-        self.assertEqual((folder / "clips" / "6.wav").read_bytes(), fitted)  # back to V2's clip exactly
+        start, end = record["edit"]["rows"]["1"]["6"]
+        # 1/0.81x of V2's 0.81x is the take at its own speed.
+        body = self.client.post(f"/session/{sid}/renders", json={"track": 1, "row": 6, "start": start, "end": end,
+                                                                 "speed": 1.235}).get_json()
+        self.assertEqual(body["render"]["source"], "take")
+        self.assertAlmostEqual(body["render"]["frames"] / 24, natural, delta=40)
 
     def test_regenerating_an_imported_line_uses_elevenlabs_once(self):
         record = self.wait(self.start(self.server_run()).get_json()["session_id"])

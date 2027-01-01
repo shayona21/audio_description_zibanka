@@ -197,7 +197,7 @@
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 1 0 2.4-5.7M4 4v4h4"/></svg>
                 New episode
             </button>
-            <a class="secondary" id="download-audio" href="#" download title="Every track mixed into one WAV, with the pieces you deleted left out">
+            <a class="secondary" id="download-audio" href="#" download title="Every track as edited, mixed into one WAV">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0 4-4m-4 4-4-4M5 20h14"/></svg>
                 Download audio
             </a>
@@ -221,8 +221,8 @@
         </section>
 
         <div class="stage-resize" id="stage-resize" role="separator" aria-orientation="vertical" tabindex="0"
-             aria-label="Resize the video" aria-valuemin="20" aria-valuemax="70" aria-valuenow="40"
-             title="Drag to resize the video (double-click: back to 4/10 of the screen)">
+             aria-label="Resize the video and the script" aria-valuemin="15" aria-valuemax="80" aria-valuenow="40"
+             title="Drag to share the width between the video and the script (double-click: back to 4/10 of the screen)">
             <span class="grip" aria-hidden="true"></span>
         </div>
 
@@ -240,11 +240,10 @@
                 <section class="side-block">
                     <h2>Reading the lanes</h2>
                     <dl class="legend">
-                        <div><dt><span class="lg-slot"></span></dt><dd>Scripted slot, TCR IN to TCR OUT</dd></div>
-                        <div><dt><span class="lg-wave"></span></dt><dd>Dubbed audio where it plays</dd></div>
+                        <div><dt><span class="lg-slot"></span></dt><dd>Scripted slot, TCR IN to TCR OUT (it moves with a moved line; a dashed outline marks where it was)</dd></div>
+                        <div><dt><span class="lg-wave"></span></dt><dd>A piece of audio, where it plays (1.25x: a new speed)</dd></div>
                         <div><dt><span class="lg-over"></span></dt><dd>Audio running past TCR OUT</dd></div>
-                        <div><dt><span class="lg-split"></span></dt><dd>A split made with the scissor</dd></div>
-                        <div><dt><span class="lg-cut"></span></dt><dd>A deleted piece: silent, and left out of the download</dd></div>
+                        <div><dt><span class="lg-split"></span></dt><dd>A cut made with the scissor</dd></div>
                         <div><dt><span class="lg-stem"></span></dt><dd>The original vocal stem, to spot overlaps</dd></div>
                         <div><dt><span class="lg-overlap"></span></dt><dd>Audio playing over the original dialogue</dd></div>
                     </dl>
@@ -256,9 +255,9 @@
                         <div><dt><kbd>←</kbd> <kbd>→</kbd></dt><dd>One frame back or on (Shift: one second)</dd></div>
                         <div><dt><kbd>+</kbd> <kbd>−</kbd></dt><dd>Zoom the waveform in or out (or Ctrl + wheel)</dd></div>
                         <div><dt><kbd>Z</kbd></dt><dd>Zoom to the selected line</dd></div>
-                        <div><dt><kbd>C</kbd></dt><dd>Scissor on or off; right-click a piece to delete it</dd></div>
+                        <div><dt><kbd>C</kbd></dt><dd>Scissor on or off; right-click a piece to play, delete or re-join it</dd></div>
                         <div><dt><kbd>O</kbd></dt><dd>Next overlap with the original dialogue (Shift: previous)</dd></div>
-                        <div><dt><kbd>Ctrl</kbd> <kbd>Z</kbd></dt><dd>Undo a split or delete (Shift: redo)</dd></div>
+                        <div><dt><kbd>Ctrl</kbd> <kbd>Z</kbd></dt><dd>Undo a cut, delete, move, speed or loudness change (Shift: redo)</dd></div>
                         <div><dt><kbd>Shift</kbd> + wheel</dt><dd>Move along the waveform</dd></div>
                         <div><dt><kbd>1</kbd>–<kbd>9</kbd></dt><dd>Mute a track (Shift: solo)</dd></div>
                     </dl>
@@ -266,6 +265,12 @@
                 <p class="side-foot" id="file-meta"></p>
             </div>
         </aside>
+    </div>
+
+    <div class="rows-resize" id="rows-resize" role="separator" aria-orientation="horizontal" tabindex="0"
+         aria-label="Resize the video and script against the lanes" aria-valuenow="340"
+         title="Drag to make the video and script taller or the lanes taller (double-click: back to the default)">
+        <span class="grip" aria-hidden="true"></span>
     </div>
 
     <!-- Transport -->
@@ -297,27 +302,48 @@
                 <span class="mix-label">Dub sound</span>
                 <input type="range" id="master-volume" min="0" max="1.5" step="0.01" value="1" aria-label="Dub sound volume">
             </label>
-            <label class="mix line-speed" id="line-speed-box" title="Select a line in the script to change its speed">
-                <span class="mix-label" id="line-speed-label">Line speed</span>
-                <input type="range" id="line-speed" min="{{ '%.2f' | format(min_speed) }}" max="{{ '%.2f' | format(max_speed) }}" step="0.01" value="1.00" disabled aria-describedby="line-speed-value">
-                <output id="line-speed-value" for="line-speed">Select a line</output>
-                <span class="suggested" id="line-speed-suggested" hidden></span>
-            </label>
         </div>
     </div>
 
-    <!-- Waveform tools: scissor, zoom, lane height, the original vocal stem -->
+    <!-- Waveform tools: edit (move, scissor, delete, speed, normalize, undo), zoom, follow, lane height,
+         overlaps and the original vocal stem. Hovering a tool shows its name and what it does. -->
     <div class="wave-tools" id="wave-tools">
-        <div class="tool-group">
-            <button class="tool-btn" id="scissor-btn" type="button" aria-pressed="false"
-                    title="Scissor (C): click a line's audio to split it. Right-click a piece to delete it.">
-                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.1 15.9M14.5 14.5 20 20M8.1 8.1 12 12"/></svg>
-                Scissor
+        <div class="tool-group edit-tools" role="toolbar" aria-label="Edit tools">
+            <button class="tool-btn icon-only" id="move-btn" type="button" aria-pressed="false" aria-label="Move tool"
+                    data-tip-title="Move" data-tip="Click a piece of audio to select it. Click it again to pick it up: it follows the pointer along its lane. Click to drop it. If another piece is there, it goes to the nearest gap that fits. Right-click puts it back.">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3.5 18.5 10l-5.8 1.9-2.2 5.9z"/><path d="m13 12 5.5 5.5"/></svg>
             </button>
-            <button class="tool-btn icon-only" id="undo-btn" type="button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled>
+            <button class="tool-btn icon-only" id="scissor-btn" type="button" aria-pressed="false" aria-label="Scissor tool"
+                    data-tip-title="Scissor" data-tip="Click a piece of audio to cut it in two. Close to the start or end, the cut snaps to the exact edge, so no sliver is left behind.">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.1 15.9M14.5 14.5 20 20M8.1 8.1 12 12"/></svg>
+            </button>
+            <button class="tool-btn icon-only" id="delete-btn" type="button" aria-label="Delete the selected piece"
+                    data-tip-title="Delete" data-tip="Remove the selected piece of audio completely. It is gone from the lanes, the download and the export. Undo brings it back.">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9.5 7V4.5h5V7M6 7l1 13h10l1-13M10 11v5.5M14 11v5.5"/></svg>
+            </button>
+            <span class="tool-sep" aria-hidden="true"></span>
+            <div class="speed-box" id="speed-box" data-tip-title="Speed"
+                 data-tip="Type a speed from {{ '%.1f' | format(min_speed) }}x to {{ '%.1f' | format(max_speed) }}x for the selected piece (or the selected line), then Apply. 1.0x is the audio as it was built. Only that piece changes; its pitch stays the same.">
+                <svg class="speed-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 17a8.5 8.5 0 1 1 17 0"/><path d="m12 15 4-5"/></svg>
+                <input type="number" id="speed-input" min="{{ '%.1f' | format(min_speed) }}" max="{{ '%.1f' | format(max_speed) }}" step="0.05" value="1.00"
+                       inputmode="decimal" aria-label="Speed of the selected piece" disabled>
+                <span class="speed-x" aria-hidden="true">x</span>
+                <button class="tool-btn" id="speed-apply" type="button" disabled>Apply</button>
+                <span class="speed-hint" id="speed-hint" hidden></span>
+            </div>
+            <span class="tool-sep" aria-hidden="true"></span>
+            <button class="tool-btn" id="normalize-btn" type="button" aria-label="Normalize the tracks to the video"
+                    data-tip-title="Normalize" data-tip="Match the loudness of all the tracks to the video's own sound (or to the original vocal stem, when it is added). Dubbed audio is usually louder. One adjustment for every track, kept under −1 dB at its loudest. The vocal stem is not changed.">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M7.5 12h9"/></svg>
+                <output class="gain-value" id="gain-value">0 dB</output>
+            </button>
+            <span class="tool-sep" aria-hidden="true"></span>
+            <button class="tool-btn icon-only" id="undo-btn" type="button" aria-label="Undo" disabled
+                    data-tip-title="Undo" data-tip="Take back the last cut, delete, move, speed or loudness change.">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>
             </button>
-            <button class="tool-btn icon-only" id="redo-btn" type="button" title="Redo (Ctrl+Shift+Z)" aria-label="Redo" disabled>
+            <button class="tool-btn icon-only" id="redo-btn" type="button" aria-label="Redo" disabled
+                    data-tip-title="Redo" data-tip="Do again what Undo took back.">
                 <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>
             </button>
         </div>
@@ -334,13 +360,13 @@
             <button class="tool-btn" id="zoom-line" type="button" title="Zoom to the selected line (Z)">Fit line</button>
         </div>
         <div class="tool-group">
-            <label class="tool-select" title="Lane height">
+            <button class="tool-btn icon-only" id="follow-btn" type="button" aria-pressed="true" aria-label="Follow the playhead"
+                    data-tip-title="Follow" data-tip="While playing, the lanes scroll with the playhead. Scroll them yourself and they wait a few seconds, then follow again. Turn off to keep the view still.">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4v16"/><path d="M12 12h8m-3-3 3 3-3 3"/></svg>
+            </button>
+            <label class="tool-select" title="Height of every lane (or drag the bottom edge of a lane)">
                 <span>Lanes</span>
-                <select id="lane-height">
-                    <option value="64">Compact</option>
-                    <option value="96" selected>Tall</option>
-                    <option value="136">Extra tall</option>
-                </select>
+                <input type="range" id="lane-height" min="48" max="240" step="4" value="96" aria-label="Lane height">
             </label>
             <div class="overlap-tools" id="overlap-tools" hidden>
                 <button class="tool-btn icon-only" id="overlap-prev" type="button" title="Previous overlap (Shift+O)" aria-label="Previous overlap">

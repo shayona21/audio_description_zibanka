@@ -92,10 +92,14 @@ export class ScriptPanel {
         const colour = this.colours(line.char_index);
         const badges = el('span', { className: 'badges' });
         if (line.edited) badges.append(el('span', { className: 'badge badge-edit', textContent: 'Edited', title: `Script: ${line.original}` }));
+        if (line.deleted) badges.append(el('span', { className: 'badge badge-deleted', textContent: 'deleted', title: "This line's audio was deleted: it is not in the download or the export" }));
+        if (line.moved) badges.append(el('span', { className: 'badge badge-moved', textContent: `moved ${line.shift_ms > 0 ? '+' : '−'}${seconds(Math.abs(line.shift_ms))}`,
+            title: 'Moved on its track in review: the export moves its TCR IN and TCR OUT with it' }));
+        if (line.cut && !line.deleted) badges.append(el('span', { className: 'badge badge-cut', textContent: 'cut', title: 'Part of this line\'s audio was cut out' }));
         if (line.overrun_ms) badges.append(el('span', { className: 'badge badge-over', textContent: `+${seconds(line.overrun_ms)}`, title: 'Audio runs past TCR OUT by this much' }));
-        if (line.line_speed && line.line_speed !== 1) badges.append(el('span', {
+        if (!line.deleted && line.line_speed && Math.abs(line.line_speed - 1) > 1e-6) badges.append(el('span', {
             className: `badge badge-speed${line.speed_set ? ' is-set' : ''}`, textContent: `${line.line_speed.toFixed(2)}x`,
-            title: line.speed_set ? 'Speed set in review' : 'Fitted to its slot (TCR IN to TCR OUT) by FFmpeg' }));
+            title: line.speed_set ? 'Speed of its take, after the speed set in review' : 'Fitted to its slot (TCR IN to TCR OUT) by FFmpeg' }));
         if (line.overlap_ms) badges.append(el('span', { className: 'badge badge-overlap', textContent: `overlaps ${(line.overlap_ms / 1000).toFixed(1)} s`, title: 'This line plays over the original dialogue (vocal stem)' }));
         if (line.silent) badges.append(el('span', { className: 'badge badge-silent', textContent: 'no audio', title: 'No sound in any track between TCR IN and TCR OUT' }));
         if (line.delay_ms) badges.append(el('span', { className: 'badge badge-late', textContent: `late ${seconds(line.delay_ms)}`, title: "Starts late because this character's previous line ran long" }));
@@ -120,7 +124,7 @@ export class ScriptPanel {
         edit.setAttribute('aria-label', `Edit row ${line.row}`);
         edit.addEventListener('click', () => this.edit(line.row));
 
-        const li = el('li', { className: 'line' }, main, el('div', { className: 'line-tools' }, play, ...(this.readOnly ? [] : [edit])));
+        const li = el('li', { className: `line${line.deleted ? ' is-deleted' : ''}` }, main, el('div', { className: 'line-tools' }, play, ...(this.readOnly ? [] : [edit])));
         li.dataset.row = line.row;
         li.style.setProperty('--c', colour);
         return li;

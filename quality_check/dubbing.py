@@ -11,9 +11,10 @@ V2 gave it, then goes straight to placing and building. Differences from V2, all
 
 * Generating is resumable: a clip already on disk is reused, so retrying after an ElevenLabs error
   carries on from the failed line instead of paying for the earlier lines again.
-* One line can be regenerated later (``regenerate_line``) or given another speed
-  (``set_line_speed``): only that clip changes, the episode is re-placed with V2's rule, and only
-  the tracks that actually changed are rebuilt.
+* One line can be regenerated later (``regenerate_line``): only that clip changes, the episode is
+  re-placed with V2's rule, and only the tracks that actually changed are rebuilt. (The reviewer's
+  speed changes are renders in the edit, see speed_render.py; the tracks as built never change for
+  them.)
 
 Each line has two files: ``clips/<row>.take.wav`` is the take (ElevenLabs, leading silence trimmed; for an imported run,
 V2's pass 1.5 take) and
@@ -304,13 +305,3 @@ def regenerate_line(folder, rows, summary, fps, synthesize, row_number, previous
     return audio, changed, moved, info
 
 
-def set_line_speed(folder, rows, summary, fps, row_number, speed, previous):
-    """Play one line at ``speed`` from its take (1.00x gives the take back exactly). No ElevenLabs
-    request."""
-    folder = Path(folder)
-    take = take_path(folder, row_number)
-    if not take.is_file():  # sessions dubbed before takes were kept: the clip is the take
-        _write(take, clip_path(folder, row_number).read_bytes())
-    wav = change_speed(take.read_bytes(), speed)  # FFmpeg unless 1.00x
-    return _replace_and_rebuild(folder, rows, summary, fps, row_number,
-                                lambda: _write(clip_path(folder, row_number), wav), previous)

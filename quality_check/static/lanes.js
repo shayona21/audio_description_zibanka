@@ -1,30 +1,41 @@
 /*
  * LaneView: one lane per track on a shared, zoomable time axis, in the style of Subtitle Edit's
- * waveform. Each lane draws the scripted slots (TCR IN to OUT), the audio where it actually plays,
- * an underline wherever audio runs past its TCR OUT, and the scissor tool's splits and deleted pieces.
- * The original vocal stem, when added, is the last lane, so overlaps with the original dialogue
- * can be seen and heard.
+ * waveform. Each lane draws the scripted slots (TCR IN to OUT), the pieces of audio the edit plays
+ * (edit_model.js) where they play, an underline wherever audio runs past its TCR OUT, and the cuts
+ * the scissor made. The original vocal stem, when added, is the last lane, so overlaps with the
+ * original dialogue can be seen and heard.
  *
  * The view shows `span` seconds from `start`: from 6 seconds (frame-level checks) to 5 minutes.
- * During playback it rolls with the playhead. Zoomed in far enough, the waveform is drawn from the
- * decoded samples instead of the 10 ms peaks, so it stays sharp at any zoom.
+ * During playback it rolls with the playhead; scrolling it by hand pauses that for a few seconds.
+ * Zoomed in far enough, the waveform is drawn from the decoded samples instead of the 10 ms peaks,
+ * so it stays sharp at any zoom.
  *
- * Mouse: click or drag to scrub, Ctrl/Cmd + wheel to zoom, Shift + wheel (or a sideways swipe)
- * to pan, the bar above the ruler to jump anywhere in the episode. With the scissor on, a click
- * splits the line's audio there; right-click a piece to delete, restore or play it.
+ * Tools (chosen in the toolbar):
+ *   none     click or drag to scrub
+ *   move     click a piece to select it; click it again to pick it up (it follows the pointer along
+ *            its lane, see-through); click to drop it. Where it would overlap another piece it
+ *            lands in the nearest room that fits; with no room it stays in hand and says so.
+ *            Right-click puts it back.
+ *   scissor  click a piece to cut it in two. Near an edge the cut snaps to the exact edge, so no
+ *            sliver of audio is ever left behind.
+ * Right-click a piece (any tool) to play, delete or re-join it.
  */
+
+import { canJoin, cutPoint, dropPosition, endOf, length, snapMove, snapSamples } from './edit_model.js';
 
 export const MIN_SPAN = 6;
 export const MAX_SPAN = 300;
+export const MIN_LANE = 48;
+export const MAX_LANE = 240;
 const RULER_HEIGHT = 24;
 const OVERVIEW_HEIGHT = 14;
 const TICK_STEPS = [0.04, 0.1, 0.2, 0.5, 1, 2, 5, 10, 15, 30, 60, 120];
 const OVERRUN = '#e8590c';
 const STEM_COLOUR = '#7048e8';
+const CUT_COLOUR = '#14212c';
 const FOLLOW_AT = 0.3;            // while playing, the playhead stays this far into the view
-const LOUD = 6;                   // peak (0..255) that counts as sound, as on the server
-const GAP_MS = 500;               // a silence this long separates two pieces of sound
-const SNAP_MS = 20;               // a split this close to an edge or another split is ignored
+const FOLLOW_RESUME_MS = 3000;    // after the reviewer scrolls the view, it rolls again this much later
+const EDGE_SCROLL_PX = 36;        // carrying a piece this close to the view's edge scrolls it
 
 function el(tag, props = {}, ...children) {
     const node = Object.assign(document.createElement(tag), props);
@@ -45,46 +56,59 @@ function rgba(hex, alpha) {
     return `rgba(${n >> 16}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
 }
 
-/** Stretches of sound in 10 ms peaks, as [start_ms, end_ms]: the pieces of a track with no script. */
-function soundRegions(peaks) {
-    const regions = [];
-    let start = -1, last = -1;
-    for (let b = 0; b < peaks.length; b++) {
-        if (peaks[b] <= LOUD) continue;
-        if (start < 0) start = b;
-        else if ((b - last) * 10 >= GAP_MS) { regions.push([start * 10, (last + 1) * 10]); start = b; }
-        last = b;
-    }
-    if (start >= 0) regions.push([start * 10, (last + 1) * 10]);
-    return regions;
+function roundRect(g, x, y, w, h, r) {
+    r = Math.max(0, Math.min(r, w / 2, h / 2));
+    g.beginPath();
+    g.moveTo(x + r, y);
+    g.arcTo(x + w, y, x + w, y + h, r);
+    g.arcTo(x + w, y + h, x, y + h, r);
+    g.arcTo(x, y + h, x, y, r);
+    g.arcTo(x, y, x + w, y, r);
+    g.closePath();
 }
 
 export class LaneView {
     /**
-     * tracks: the session's tracks; stem: null or { status, name, peaks, error, progress } for the
-     * vocal stem lane; cuts: { points, deleted }; handlers: seek, mute, solo, volume, cuts,
-     * playRange, removeStem, view (the view changed: save it).
+     * tracks: the session's tracks; lines: the lines as the edit plays them (app.js derives
+     * audio_start_ms/audio_end_ms/shift_ms/deleted from the edit); edit, renders: the edit and its
+     * renders' info; stem: null or { status, name, peaks, error, progress } for the vocal stem lane;
+     * handlers: seek, mute, solo, volume, edit(next, label), select(selection), playRange,
+     * removeStem, message, view, laneHeight, speed(selection).
      */
-    constructor(root, { tracks, lines, peaks, colours, duration, cuts, stem = null, span = 60, laneHeight = 80, handlers }) {
+    constructor(root, { tracks, lines, peaks, colours, duration, edit, renders = {}, stem = null, span = 60,
+                        laneHeight = 96, limit = Infinity, handlers }) {
         this.root = root;
         this.tracks = tracks;
         this.colours = colours;
         this.peaks = peaks;
         this.duration = Math.max(duration, 1);
         this.handlers = handlers;
-        this.cuts = cuts || { points: [], deleted: [] };
+        this.edit = edit;
+        this.renders = renders;
+        this.renderBuffers = new Map();   // render id -> AudioBuffer (sharp waveform when zoomed in)
+        this.renderPeaks = new Map();     // render id -> Uint8Array of 10 ms peaks
+        this.limit = limit;               // last timeline sample a piece may reach
         this.stem = stem;
         this.overlaps = [];               // [{ track, start_ms, end_ms }]: audio over the original dialogue
         this.buffers = [];
         this.laneHeight = laneHeight;
-        this.scissor = false;
-        this.follow = true;
+        this.tool = 'none';
+        this.selection = null;            // { key, id }: the piece selected with the move tool
+        this.carrying = null;             // { key, id, grab, at, land }: the piece picked up
+        this.hover = null;                // { lane, at, snapped }: where the scissor would cut
+        this.autoFollow = true;           // the Follow button
+        this.followPausedUntil = 0;       // the reviewer scrolled the view: wait before rolling again
         this.time = 0;
         this.view = { start: 0, span: this._clampSpan(span) };
         this._setLines(lines);
         this._build();
         this._resizeObserver = new ResizeObserver(() => this.draw());
         this._resizeObserver.observe(this.timeline);
+        this._onKey = event => {
+            // Escape puts back a piece in hand (as right-click does); nothing else is bound here.
+            if (event.key === 'Escape' && this.carrying) { event.preventDefault(); event.stopPropagation(); this.cancelCarry(); }
+        };
+        document.addEventListener('keydown', this._onKey, true);
         this.draw();
     }
 
@@ -93,6 +117,7 @@ export class LaneView {
     get maxSpan() { return Math.min(MAX_SPAN, Math.max(MIN_SPAN, this.duration)); }
     _clampSpan(span) { return Math.min(this.maxSpan || MAX_SPAN, Math.max(MIN_SPAN, span)); }
     _clampStart(start, span = this.view.span) { return Math.max(0, Math.min(start, this.duration - span)); }
+    get rate() { return this.edit ? this.edit.rate : 24000; }
 
     /** Show `span` seconds, keeping `anchor` (seconds) at the same place on screen. */
     zoomTo(span, anchor = this.time) {
@@ -111,6 +136,7 @@ export class LaneView {
         const length = (endMs - startMs) / 1000;
         const span = this._clampSpan(Math.max(MIN_SPAN, length * 1.4));
         this.view = { span, start: this._clampStart(startMs / 1000 - (span - length) / 2, span) };
+        this._pauseFollow();
         this.draw();
         this.handlers.view?.({ span });
     }
@@ -122,25 +148,42 @@ export class LaneView {
         this.draw();
     }
 
-    setFollow(on) { this.follow = on; }
+    /** Play pressed (true): roll with the playhead again now. */
+    setFollow(on) { if (on) this.followPausedUntil = 0; }
+    /** The Follow button: roll with the playhead while playing at all. */
+    setAutoFollow(on) { this.autoFollow = on; this.followPausedUntil = 0; }
+    _pauseFollow() { this.followPausedUntil = performance.now() + FOLLOW_RESUME_MS; }
 
     /* ---------------- data ---------------- */
 
     _setLines(lines) {
         this.lines = lines;
         this.linesByTrack = this.tracks.map(t => lines.filter(l => l.char_index === t.index));
-        // What the scissor can split: each line's audio, or stretches of sound on a lane with no lines.
-        this.clips = this.tracks.map((t, i) => this.linesByTrack[i].length
-            ? this.linesByTrack[i].map(l => [l.audio_start_ms, l.audio_end_ms]).sort((a, b) => a[0] - b[0])
-            : soundRegions(this.peaks.tracks[String(t.index)] || []));
     }
 
     /** New lines, peaks and length after a line is regenerated. */
     update({ lines, peaks, duration }) {
-        this.peaks = peaks;
+        if (peaks) this.peaks = peaks;
         if (Number.isFinite(duration) && duration > 0) this.duration = Math.max(this.duration, duration);
         this._setLines(lines);
         this.draw();
+    }
+
+    /** The edit changed (a cut, a move, a speed, undo...): redraw it. */
+    setEdit(edit, renders, lines, limit = this.limit) {
+        this.edit = edit;
+        this.renders = renders;
+        this.limit = limit;
+        if (lines) this._setLines(lines);
+        if (this.selection && !this._selected()) this.select(null);
+        if (this.carrying && !this._piece(this.carrying.key, this.carrying.id)) this._endCarry();
+        this.hover = null;
+        this.draw();
+    }
+
+    setRender(id, buffer, peaks) {
+        if (buffer) this.renderBuffers.set(id, buffer);
+        if (peaks) this.renderPeaks.set(id, peaks);
     }
 
     /** Decoded samples per track (and the stem last), for sharp waveforms when zoomed in. */
@@ -154,11 +197,6 @@ export class LaneView {
         this.draw();
     }
 
-    setCuts(cuts) {
-        this.cuts = cuts;
-        this.draw();
-    }
-
     setStem(stem) {
         const rebuild = Boolean(stem) !== Boolean(this.stem);
         this.stem = stem;
@@ -168,22 +206,40 @@ export class LaneView {
     }
 
     setLaneHeight(height) {
-        this.laneHeight = height;
-        this.root.style.setProperty('--lane-height', `${height}px`);
+        this.laneHeight = Math.round(Math.min(MAX_LANE, Math.max(MIN_LANE, height)));
+        this.root.style.setProperty('--lane-height', `${this.laneHeight}px`);
         this.draw();
     }
 
-    setScissor(on) {
-        this.scissor = on;
-        this.timeline.classList.toggle('is-scissor', on);
+    /** 'none' (scrub), 'move' or 'scissor'. */
+    setTool(tool) {
+        if (this.carrying && tool !== 'move') this.cancelCarry();
+        this.tool = tool;
+        this.hover = null;
+        this.timeline.classList.toggle('is-scissor', tool === 'scissor');
+        this.timeline.classList.toggle('is-move', tool === 'move');
+        this.draw();
     }
 
     /** Outline one line (Excel row) in its lane: the line selected in the script panel. */
     setSelected(row) {
-        if (row === this.selected) return;
-        this.selected = row;
+        if (row === this.selectedRow) return;
+        this.selectedRow = row;
         this.draw();
     }
+
+    /** Select a piece ({ key, id }) or nothing. */
+    select(selection, { notify = true } = {}) {
+        const same = (selection && this.selection && selection.key === this.selection.key && selection.id === this.selection.id)
+            || (!selection && !this.selection);
+        this.selection = selection;
+        if (!same && notify) this.handlers.select?.(selection ? this._selected() && selection : null);
+        this.draw();
+    }
+
+    _piece(key, id) { return this.edit ? (this.edit.tracks[key] || []).find(p => p.id === id) || null : null; }
+    _selected() { return this.selection ? this._piece(this.selection.key, this.selection.id) : null; }
+    selectedPiece() { const piece = this._selected(); return piece ? { key: this.selection.key, piece } : null; }
 
     setDuration(seconds) {
         if (Number.isFinite(seconds) && seconds > 0 && Math.abs(seconds - this.duration) > 0.01) {
@@ -200,10 +256,11 @@ export class LaneView {
         const moved = Math.abs(seconds - this.time) > 1e-4;
         this.time = seconds;
         const { start, span } = this.view;
-        if (playing && this.follow) {
+        const following = playing && this.autoFollow && !this.carrying && performance.now() >= this.followPausedUntil;
+        if (following) {
             const target = this._clampStart(seconds - FOLLOW_AT * span);
             if (Math.abs(target - start) * this._pxPerSecond() >= 0.5) this.panTo(target);
-        } else if (moved && (seconds < start || seconds > start + span)) {
+        } else if (moved && !playing && (seconds < start || seconds > start + span)) {
             // Only a seek brings the view back; while paused the reviewer may look anywhere.
             this.panTo(seconds - FOLLOW_AT * span);
         }
@@ -250,12 +307,39 @@ export class LaneView {
         volume.addEventListener('dblclick', () => { volume.value = '1'; this.handlers.volume(i, 1); });
         const detailNode = el('span', { textContent: detail });
         const title = el('div', { className: 'lane-title' }, el('strong', { textContent: name, title: name }), detailNode);
+        const grip = el('div', { className: 'lane-resize', title: 'Drag to make the lanes taller or shorter' });
+        grip.setAttribute('aria-hidden', 'true');
+        this._bindLaneResize(grip);
         const head = el('div', { className: `lane-head${stem ? ' stem-head' : ''}` },
             el('span', { className: 'lane-key', textContent: !stem && i < 9 ? String(i + 1) : '' }),
             el('span', { className: 'swatch', style: `background:${colour}` }),
-            title, el('div', { className: 'lane-ms' }, mute, solo), volume);
+            title, el('div', { className: 'lane-ms' }, mute, solo), volume, grip);
         head.style.setProperty('--lane', colour);
         return { head, mute, solo, volume, detail: detailNode, title };
+    }
+
+    /** Dragging the bottom edge of a lane's head sets the height of every lane. */
+    _bindLaneResize(grip) {
+        let from = null;
+        grip.addEventListener('pointerdown', event => {
+            if (event.button !== 0) return;
+            event.preventDefault();
+            from = { y: event.clientY, height: this.laneHeight };
+            grip.setPointerCapture(event.pointerId);
+            document.body.classList.add('is-resizing-rows');
+        });
+        grip.addEventListener('pointermove', event => {
+            if (!from) return;
+            this.setLaneHeight(from.height + event.clientY - from.y);
+        });
+        const end = () => {
+            if (!from) return;
+            from = null;
+            document.body.classList.remove('is-resizing-rows');
+            this.handlers.laneHeight?.(this.laneHeight);
+        };
+        grip.addEventListener('pointerup', end);
+        grip.addEventListener('pointercancel', end);
     }
 
     _build() {
@@ -272,7 +356,7 @@ export class LaneView {
         this.timeline = el('div', { className: 'lane-timeline' },
             el('div', { className: 'lane-body ruler-body' }, this.overview, this.rulerCanvas), this.playhead);
 
-        const lanes = this.tracks.map((track, i) => ({
+        const lanes = this.tracks.map(track => ({
             name: track.character, detail: `${track.lines} line${track.lines === 1 ? '' : 's'}`,
             colour: this.colours(track.index), label: `${track.character} track` }));
         if (this.stem) lanes.push({ name: 'Vocal stem', detail: '', colour: STEM_COLOUR, label: 'Original vocal stem', stem: true });
@@ -297,7 +381,8 @@ export class LaneView {
         this.root.style.setProperty('--lane-height', `${this.laneHeight}px`);
         this.root.replaceChildren(el('div', { className: 'lanes-grid' }, heads, this.timeline));
         this._bindPointer();
-        this.setScissor(this.scissor);
+        this.timeline.classList.toggle('is-scissor', this.tool === 'scissor');
+        this.timeline.classList.toggle('is-move', this.tool === 'move');
     }
 
     _renderStemHead() {
@@ -312,19 +397,29 @@ export class LaneView {
         [lane.mute, lane.solo, lane.volume].forEach(control => { control.disabled = !ready || !s.playable; });
     }
 
-    /* ---------------- pointer: scrub, pan, zoom, scissor, right-click ---------------- */
+    /* ---------------- pointer: scrub, pan, zoom, tools, right-click ---------------- */
 
     _timeAt(clientX) {
         const rect = this.timeline.getBoundingClientRect();
         return this.view.start + (clientX - rect.left) / rect.width * this.view.span;
     }
 
+    _sampleAt(clientX) { return Math.round(this._timeAt(clientX) * this.rate); }
+
     _laneAt(clientY) {
-        const index = this.canvases.findIndex(c => {
+        return this.canvases.findIndex(c => {
             const r = c.getBoundingClientRect();
             return clientY >= r.top && clientY < r.bottom;
         });
-        return index;
+    }
+
+    /** The edit's key for lane i, or null for the stem lane (never edited). */
+    _keyOf(lane) { return lane >= 0 && lane < this.tracks.length ? String(this.tracks[lane].index) : null; }
+    _laneOf(key) { return this.tracks.findIndex(t => String(t.index) === key); }
+
+    _snap() {
+        const samplesPerPixel = this.view.span * this.rate / (this.timeline.clientWidth || 1);
+        return snapSamples(samplesPerPixel, this.rate);
     }
 
     _bindPointer() {
@@ -344,19 +439,31 @@ export class LaneView {
         const overviewTo = clientX => {
             const rect = this.overview.getBoundingClientRect();
             const t = (clientX - rect.left) / rect.width * this.duration;
-            this.follow = false;
+            this._pauseFollow();
             this.panTo(t - this.view.span / 2);
         };
         this.timeline.addEventListener('pointerdown', event => {
             if (event.button !== 0) return;
             this._closeMenu();
+            const lane = this._laneAt(event.clientY);
+            const key = this._keyOf(lane);
             if (this.overview.contains(event.target)) {
                 dragging = 'overview';
                 overviewTo(event.clientX);
-            } else if (this.scissor && this._laneAt(event.clientY) >= 0) {
-                this._split(this._laneAt(event.clientY), this._timeAt(event.clientX) * 1000);
+            } else if (this.carrying) {
+                this._drop();
+                return;
+            } else if (this.tool === 'scissor' && key !== null) {
+                this._cut(key, this._sampleAt(event.clientX));
+                return;
+            } else if (this.tool === 'move' && key !== null && this._pieceUnder(key, event.clientX)) {
+                const piece = this._pieceUnder(key, event.clientX);
+                const selected = this.selection && this.selection.key === key && this.selection.id === piece.id;
+                if (selected) this._pickUp(key, piece, event.clientX);
+                else this.select({ key, id: piece.id });
                 return;
             } else {
+                if (this.tool === 'move' && this.selection) this.select(null);
                 dragging = 'scrub';
                 this.timeline.classList.add('is-scrubbing');
                 seekTo(event.clientX);
@@ -364,8 +471,14 @@ export class LaneView {
             this.timeline.setPointerCapture(event.pointerId);
         });
         this.timeline.addEventListener('pointermove', event => {
+            this._lastX = event.clientX;
             if (dragging === 'scrub') seekTo(event.clientX);
             else if (dragging === 'overview') overviewTo(event.clientX);
+            else if (this.carrying) this._carryTo(event.clientX);
+            else if (this.tool === 'scissor') this._hoverCut(event.clientX, event.clientY);
+        });
+        this.timeline.addEventListener('pointerleave', () => {
+            if (this.hover) { this.hover = null; this.draw(); }
         });
         const end = () => { dragging = null; this.timeline.classList.remove('is-scrubbing'); };
         this.timeline.addEventListener('pointerup', end);
@@ -377,97 +490,157 @@ export class LaneView {
                 this.zoomBy(Math.exp(event.deltaY * 0.0025), this._timeAt(event.clientX));
             } else if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
                 event.preventDefault();
-                this.follow = false;                  // looking elsewhere: stop rolling until Play
+                this._pauseFollow();                  // looking elsewhere: roll again in a moment
                 const delta = event.shiftKey ? event.deltaY || event.deltaX : event.deltaX;
                 this.panTo(this.view.start + delta / this._pxPerSecond());
+                if (this.carrying) this._carryTo(event.clientX);
             }
         }, { passive: false });
 
         this.timeline.addEventListener('contextmenu', event => {
-            const lane = this._laneAt(event.clientY);
-            if (lane < 0 || lane >= this.tracks.length) return;
-            const piece = this._pieceAt(lane, this._timeAt(event.clientX) * 1000);
+            if (this.carrying) {                      // right-click: put it back where it was
+                event.preventDefault();
+                this.cancelCarry();
+                return;
+            }
+            const key = this._keyOf(this._laneAt(event.clientY));
+            if (key === null) return;
+            const piece = this._pieceUnder(key, event.clientX);
             if (!piece) return;
             event.preventDefault();
-            this._openMenu(event.clientX, event.clientY, lane, piece);
+            this._openMenu(event.clientX, event.clientY, key, piece);
         });
     }
 
-    /* ---------------- scissor: pieces, splits, deletes ---------------- */
-
-    _pointsOn(lane) {
-        return this.cuts.points.filter(p => p.track === this.tracks[lane].index).map(p => p.ms).sort((a, b) => a - b);
+    /** The piece under the pointer on a track (within a couple of pixels of a short piece). */
+    _pieceUnder(key, clientX) {
+        const sample = this._sampleAt(clientX);
+        const slack = Math.round(2 * this.view.span * this.rate / (this.timeline.clientWidth || 1));
+        const list = this.edit.tracks[key] || [];
+        return list.find(p => p.at <= sample && sample < endOf(p))
+            || list.find(p => p.at - slack <= sample && sample < endOf(p) + slack) || null;
     }
 
-    _isDeleted(lane, a, b) {
-        const index = this.tracks[lane].index;
-        return this.cuts.deleted.some(d => d.track === index && d.start_ms <= a + 1 && d.end_ms >= b - 1);
+    /* ---------------- scissor ---------------- */
+
+    _hoverCut(clientX, clientY) {
+        const lane = this._laneAt(clientY);
+        const key = this._keyOf(lane);
+        const next = key === null ? null : (() => {
+            const point = cutPoint(this.edit, key, this._sampleAt(clientX), this._snap());
+            return point ? { lane, at: point.at, snapped: point.snapped } : null;
+        })();
+        const same = next && this.hover && next.lane === this.hover.lane && next.at === this.hover.at;
+        if (same || (!next && !this.hover)) return;
+        const lanes = new Set([next?.lane, this.hover?.lane].filter(l => l != null));
+        this.hover = next;
+        for (const l of lanes) this._drawLane(this.canvases[l], l);
     }
 
-    /** The piece of a clip under `ms`: the clip's own edges or the splits inside it. */
-    _pieceAt(lane, ms) {
-        const clip = this.clips[lane].find(([a, b]) => ms >= a && ms <= b);
-        if (!clip) return null;
-        const inside = this._pointsOn(lane).filter(p => p > clip[0] && p < clip[1]);
-        const edges = [clip[0], ...inside, clip[1]];
-        for (let k = 0; k < edges.length - 1; k++) {
-            if (ms >= edges[k] && ms <= edges[k + 1]) {
-                return { start: edges[k], end: edges[k + 1], clip, leftCut: k > 0, rightCut: k < edges.length - 2,
-                         deleted: this._isDeleted(lane, edges[k], edges[k + 1]) };
-            }
-        }
-        return null;
-    }
-
-    _change(next, label) { this.handlers.cuts(next, label); }
-
-    _split(lane, ms) {
-        if (lane >= this.tracks.length) return;                      // the stem is not cut
-        ms = Math.round(ms);
-        const piece = this._pieceAt(lane, ms);
-        if (!piece) {
-            this.handlers.message?.("Click inside a line's audio to split it.");
+    _cut(key, sample) {
+        const point = cutPoint(this.edit, key, sample, this._snap());
+        if (!point) {
+            this.handlers.message?.('Click on a piece of audio to cut it.');
             return;
         }
-        if (ms - piece.start < SNAP_MS || piece.end - ms < SNAP_MS) return;
-        const track = this.tracks[lane].index;
-        // Splitting a deleted piece leaves both halves deleted.
-        const deleted = piece.deleted
-            ? this.cuts.deleted.flatMap(d => d.track === track && d.start_ms <= piece.start + 1 && d.end_ms >= piece.end - 1
-                ? [{ track, start_ms: piece.start, end_ms: ms }, { track, start_ms: ms, end_ms: piece.end }] : [d])
-            : this.cuts.deleted;
-        this._change({ points: [...this.cuts.points, { track, ms }], deleted }, 'Split');
+        if (point.snapped) {
+            // At the edge already: cutting here would leave nothing (or a sliver) on one side.
+            this.handlers.message?.(`That is the exact ${point.snapped} of the piece: there is nothing to cut off there.`);
+            return;
+        }
+        this.handlers.edit({ op: 'split', key, id: point.piece.id, at: point.at }, 'Cut');
     }
 
-    _setDeleted(lane, piece, on) {
-        const track = this.tracks[lane].index;
-        const others = this.cuts.deleted.filter(d => !(d.track === track && d.start_ms < piece.end && d.end_ms > piece.start));
-        this._change({ points: this.cuts.points,
-                       deleted: on ? [...others, { track, start_ms: piece.start, end_ms: piece.end }] : others },
-                     on ? 'Delete piece' : 'Restore piece');
+    /* ---------------- move ---------------- */
+
+    _pickUp(key, piece, clientX) {
+        this.carrying = { key, id: piece.id, grab: this._sampleAt(clientX) - piece.at, at: piece.at, land: piece.at };
+        this.timeline.classList.add('is-carrying');
+        // A click anywhere outside the lanes (the script, the toolbar) puts the piece back.
+        this._carryAway = event => { if (!this.timeline.contains(event.target)) this.cancelCarry(); };
+        document.addEventListener('pointerdown', this._carryAway, true);
+        this._carryTo(clientX);
+        this._edgeLoop();
     }
 
-    _removeSplit(lane, ms) {
-        const track = this.tracks[lane].index;
-        this._change({ points: this.cuts.points.filter(p => !(p.track === track && p.ms === ms)), deleted: this.cuts.deleted },
-                     'Remove split');
+    _endCarry() {
+        this.carrying = null;
+        cancelAnimationFrame(this._edgeFrame);
+        this.timeline.classList.remove('is-carrying');
+        document.removeEventListener('pointerdown', this._carryAway, true);
     }
 
-    _openMenu(x, y, lane, piece) {
+    _carryTo(clientX) {
+        const c = this.carrying;
+        if (!c) return;
+        const piece = this._piece(c.key, c.id);
+        if (!piece) { this.cancelCarry(); return; }
+        const size = length(piece);
+        const limit = Number.isFinite(this.limit) ? this.limit : Infinity;
+        let at = Math.max(0, this._sampleAt(clientX) - c.grab);
+        at = Math.min(at, Math.max(0, limit - size));
+        c.at = snapMove(this.edit, c.key, c.id, size, at, this._snap());
+        c.land = dropPosition(this.edit, c.key, c.id, size, c.at, limit);
+        this._drawLane(this.canvases[this._laneOf(c.key)], this._laneOf(c.key));
+    }
+
+    /** While carrying, the view scrolls when the pointer is near its left or right edge. */
+    _edgeLoop() {
+        if (!this.carrying) return;
+        const rect = this.timeline.getBoundingClientRect();
+        const x = this._lastX;
+        if (x != null) {
+            const left = x - rect.left, right = rect.right - x;
+            const speed = left < EDGE_SCROLL_PX ? -(EDGE_SCROLL_PX - left) : right < EDGE_SCROLL_PX ? EDGE_SCROLL_PX - right : 0;
+            if (speed) {
+                this.panTo(this.view.start + speed * 0.5 / this._pxPerSecond());
+                this._carryTo(x);
+            }
+        }
+        this._edgeFrame = requestAnimationFrame(() => this._edgeLoop());
+    }
+
+    _drop() {
+        const c = this.carrying;
+        if (!c) return;
+        if (c.land === null) {
+            this.handlers.message?.('There is no room on this track for this piece: no gap is long enough. '
+                + 'Move or delete another piece first, or right-click to put it back.');
+            return;                           // still in hand
+        }
+        const piece = this._piece(c.key, c.id);
+        this._endCarry();
+        if (piece && c.land !== piece.at) {
+            const nudged = c.land !== c.at;
+            this.handlers.edit({ op: 'move', key: c.key, id: c.id, at: c.land }, 'Move');
+            if (nudged) this.handlers.message?.('Another piece was there, so it went to the nearest place it fits.');
+        } else {
+            this.draw();
+        }
+    }
+
+    cancelCarry() {
+        if (!this.carrying) return;
+        this._endCarry();
+        this.draw();
+    }
+
+    /* ---------------- right-click menu ---------------- */
+
+    _openMenu(x, y, key, piece) {
         this._closeMenu();
-        const neighbour = ms => this._pieceAt(lane, ms);
+        const list = [...(this.edit.tracks[key] || [])].sort((a, b) => a.at - b.at);
+        const i = list.findIndex(p => p.id === piece.id);
+        const left = list[i - 1], right = list[i + 1];
+        const rate = this.rate;
         const items = [
-            ['Play this piece', () => this.handlers.playRange(piece.start / 1000, piece.end / 1000)],
-            piece.deleted ? ['Restore this piece', () => this._setDeleted(lane, piece, false)]
-                          : ['Delete this piece', () => this._setDeleted(lane, piece, true), 'danger'],
+            ['Play this piece', () => this.handlers.playRange(piece.at / rate, endOf(piece) / rate)],
+            ['Select', () => { this.handlers.chooseTool?.('move'); this.select({ key, id: piece.id }); }],
+            ['Change speed…', () => { this.select({ key, id: piece.id }); this.handlers.speed?.(); }],
+            ['Delete this piece', () => this.handlers.edit({ op: 'delete', key, ids: [piece.id] }, 'Delete'), 'danger'],
         ];
-        // A split can go when the pieces either side are both kept (else what to keep is unclear).
-        if (piece.leftCut && !piece.deleted && !neighbour(piece.start - 1)?.deleted) {
-            items.push(['Remove the split on the left', () => this._removeSplit(lane, piece.start)]);
-        }
-        if (piece.rightCut && !piece.deleted && !neighbour(piece.end + 1)?.deleted) {
-            items.push(['Remove the split on the right', () => this._removeSplit(lane, piece.end)]);
-        }
+        if (canJoin(left, piece)) items.push(['Remove the cut on the left', () => this.handlers.edit({ op: 'join', key, left: left.id, right: piece.id }, 'Join')]);
+        if (canJoin(piece, right)) items.push(['Remove the cut on the right', () => this.handlers.edit({ op: 'join', key, left: piece.id, right: right.id }, 'Join')]);
         const menu = el('div', { className: 'lane-menu', role: 'menu' });
         for (const [label, act, tone] of items) {
             const item = el('button', { type: 'button', className: `lane-menu-item${tone ? ` is-${tone}` : ''}`, textContent: label });
@@ -529,8 +702,10 @@ export class LaneView {
         // Where each track has audio, as faint ticks: enough to find your way round the episode.
         const scale = width / this.duration;
         g.fillStyle = 'rgba(4, 79, 137, 0.35)';
-        for (const lane of this.linesByTrack) {
-            for (const line of lane) g.fillRect(line.start_ms / 1000 * scale, 5, Math.max(1, (line.end_ms - line.start_ms) / 1000 * scale), OVERVIEW_HEIGHT - 10);
+        if (this.edit) {
+            for (const list of Object.values(this.edit.tracks)) {
+                for (const p of list) g.fillRect(p.at / this.rate * scale, 5, Math.max(1, length(p) / this.rate * scale), OVERVIEW_HEIGHT - 10);
+            }
         }
         g.fillStyle = '#e03131';          // overlaps, so they can be found from anywhere
         for (const r of this.overlaps) g.fillRect(r.start_ms / 1000 * scale, 2, Math.max(2, (r.end_ms - r.start_ms) / 1000 * scale), OVERVIEW_HEIGHT - 4);
@@ -563,12 +738,12 @@ export class LaneView {
         }
     }
 
-    /** Peak (0..255) in [t0, t1) seconds of lane i: from the samples when zoomed in, else the 10 ms peaks. */
-    _peakFn(i) {
-        const isStem = this.stem && i === this.tracks.length;
-        const peaks = isStem ? (this.stem.peaks || []) : (this.peaks.tracks[String(this.tracks[i].index)] || []);
-        const perSecond = isStem ? 100 : this.peaks.per_second;
-        const buffer = this.buffers[i];
+    /**
+     * Peak (0..255) of a source between source times s0 and s1 (seconds): from the decoded samples
+     * when zoomed in, else the 10 ms peaks. `source` is { buffer, peaks, perSecond }.
+     */
+    _peakFn(source) {
+        const buffer = source.buffer;
         const samplesPerColumn = buffer ? this.view.span * buffer.sampleRate / (this.timeline.clientWidth * (window.devicePixelRatio || 1)) : Infinity;
         if (buffer && samplesPerColumn <= 200) {
             const data = buffer.getChannelData(0);
@@ -583,6 +758,8 @@ export class LaneView {
                 return Math.min(255, peak * 255);
             };
         }
+        const peaks = source.peaks || [];
+        const perSecond = source.perSecond || 100;
         return (t0, t1) => {
             let peak = 0;
             const b1 = Math.min(peaks.length, Math.max(Math.floor(t0 * perSecond) + 1, Math.ceil(t1 * perSecond)));
@@ -591,83 +768,219 @@ export class LaneView {
         };
     }
 
+    _sourceOf(lane, src) {
+        if (src === 'track') {
+            return { buffer: this.buffers[lane], peaks: this.peaks.tracks[String(this.tracks[lane].index)] || [],
+                     perSecond: this.peaks.per_second };
+        }
+        return { buffer: this.renderBuffers.get(src), peaks: this.renderPeaks.get(src), perSecond: 100 };
+    }
+
+    /** Waveform columns for one piece drawn at timeline sample `at` (the piece's own, or a ghost's). */
+    _drawPieceWave(g, lane, piece, at, colour, { dpr, width, mid, peakFns }) {
+        const { start, span } = this.view;
+        const rate = this.rate;
+        const columns = Math.round(width * dpr);
+        const perColumn = span / columns;
+        const t0 = at / rate, t1 = (at + length(piece)) / rate;
+        const c0 = Math.max(0, Math.floor((t0 - start) / perColumn));
+        const c1 = Math.min(columns, Math.ceil((t1 - start) / perColumn));
+        if (c1 <= c0) return;
+        if (!peakFns.has(piece.src)) peakFns.set(piece.src, this._peakFn(this._sourceOf(lane, piece.src)));
+        const peakOf = peakFns.get(piece.src);
+        const offset = piece.start / rate - t0;          // source time = timeline time + offset
+        g.fillStyle = colour;
+        for (let c = c0; c < c1; c++) {
+            const a = Math.max(t0, start + c * perColumn), b = Math.min(t1, start + (c + 1) * perColumn);
+            if (b <= a) continue;
+            const peak = peakOf(a + offset, b + offset);
+            if (peak < 2) continue;
+            const h = Math.sqrt(peak / 255) * (mid - 7);
+            g.fillRect(c / dpr, mid - h, 1 / dpr, h * 2);
+        }
+    }
+
     _drawLane(canvas, i) {
+        if (!canvas) return;
         const height = this.laneHeight;
         const { g, width, dpr } = this._prepare(canvas, height);
         const isStem = this.stem && i === this.tracks.length;
         const colour = isStem ? STEM_COLOUR : this.colours(this.tracks[i].index);
         const { start, span } = this.view;
         const msToX = ms => (ms / 1000 - start) / span * width;
+        const sampleToX = s => (s / this.rate - start) / span * width;
         const mid = height / 2;
 
-        if (isStem && this.stem.status !== 'ready') {
-            g.fillStyle = '#8a949d';
-            g.font = '500 12.5px "IBM Plex Sans", system-ui, sans-serif';
-            g.textBaseline = 'middle';
-            const p = this.stem.progress;
-            const text = this.stem.status === 'error' ? this.stem.error || "The vocal stem couldn't be added."
-                : p && p.phase === 'fetching' && p.total ? `Fetching from Google Drive… ${Math.round(100 * p.done / p.total)}%`
-                : p && p.phase === 'uploading' && p.total ? `Uploading the vocal stem… ${Math.round(100 * p.done / p.total)}%`
-                : 'Preparing the vocal stem…';
-            g.fillText(text, 12, mid);
+        if (isStem) {
+            if (this.stem.status !== 'ready') {
+                g.fillStyle = '#8a949d';
+                g.font = '500 12.5px "IBM Plex Sans", system-ui, sans-serif';
+                g.textBaseline = 'middle';
+                const p = this.stem.progress;
+                const text = this.stem.status === 'error' ? this.stem.error || "The vocal stem couldn't be added."
+                    : p && p.phase === 'fetching' && p.total ? `Fetching from Google Drive… ${Math.round(100 * p.done / p.total)}%`
+                    : p && p.phase === 'uploading' && p.total ? `Uploading the vocal stem… ${Math.round(100 * p.done / p.total)}%`
+                    : 'Preparing the vocal stem…';
+                g.fillText(text, 12, mid);
+                return;
+            }
+            const whole = { at: 0, start: 0, end: Math.round(this.duration * this.rate), src: 'stem' };
+            const peakFns = new Map([['stem', this._peakFn({ buffer: this.buffers[i], peaks: this.stem.peaks, perSecond: 100 })]]);
+            this._drawPieceWave(g, i, whole, 0, colour, { dpr, width, mid, peakFns });
+            this._drawOverlaps(g, this.overlaps, msToX, height);
             return;
         }
 
-        // Scripted slots
-        const lines = isStem ? [] : this.linesByTrack[i];
+        const key = String(this.tracks[i].index);
+        // Scripted slots: TCR IN to OUT, moved with the line when the reviewer moved it (the export
+        // moves its TCRs too); its place in the script stays as a faint dashed outline.
+        const lines = this.linesByTrack[i];
         for (const line of lines) {
-            const x0 = msToX(line.start_ms), x1 = msToX(line.end_ms);
+            const shift = line.shift_ms || 0;
+            const x0 = msToX(line.start_ms + shift), x1 = msToX(line.end_ms + shift);
+            if (shift) {
+                const o0 = msToX(line.start_ms), o1 = msToX(line.end_ms);
+                if (o1 >= 0 && o0 <= width) {
+                    g.setLineDash([4, 4]);
+                    g.strokeStyle = rgba(colour, 0.35);
+                    g.lineWidth = 1;
+                    g.strokeRect(Math.round(o0) + 0.5, 4.5, Math.max(1, Math.round(o1 - o0) - 1), height - 9);
+                    g.setLineDash([]);
+                }
+            }
             if (x1 < 0 || x0 > width) continue;
-            g.fillStyle = rgba(colour, 0.09);
+            g.fillStyle = rgba(colour, line.deleted ? 0.04 : 0.09);
             g.fillRect(x0, 4, Math.max(1, x1 - x0), height - 8);
-            const selected = line.row === this.selected;
+            const selected = line.row === this.selectedRow;
             g.strokeStyle = selected ? '#14212c' : rgba(colour, 0.45);
             g.lineWidth = selected ? 2 : 1;
             g.strokeRect(Math.round(x0) + 0.5, 4.5, Math.max(1, Math.round(x1 - x0) - 1), height - 9);
-            if (selected) {
-                const a0 = msToX(line.audio_start_ms), a1 = msToX(line.audio_end_ms);
-                g.fillStyle = 'rgba(20, 33, 44, 0.06)';
-                g.fillRect(a0, 2, Math.max(1, a1 - a0), height - 4);
+        }
+
+        // Pieces: a block each, its waveform inside. Deleted pieces are simply not there.
+        const list = this.edit ? this.edit.tracks[key] || [] : [];
+        const carrying = this.carrying && this.carrying.key === key ? this.carrying : null;
+        const selectedId = this.selection && this.selection.key === key ? this.selection.id : null;
+        const peakFns = new Map();
+        const view0 = Math.floor(start * this.rate), view1 = Math.ceil((start + span) * this.rate);
+        for (const p of list) {
+            if (endOf(p) < view0 || p.at > view1) continue;
+            const x0 = sampleToX(p.at), x1 = sampleToX(endOf(p));
+            const lifted = carrying && carrying.id === p.id;
+            const row = p.row != null && p.row === this.selectedRow;
+            if (lifted) {                     // where it was: an empty outline while it is in hand
+                g.setLineDash([3, 3]);
+                g.strokeStyle = rgba(colour, 0.6);
+                g.lineWidth = 1;
+                roundRect(g, x0 + 0.5, 2.5, Math.max(1, x1 - x0 - 1), height - 5, 4);
+                g.stroke();
+                g.setLineDash([]);
+                continue;
+            }
+            g.fillStyle = rgba(colour, p.id === selectedId ? 0.2 : row ? 0.13 : 0.07);
+            roundRect(g, x0, 2, Math.max(1, x1 - x0), height - 4, 4);
+            g.fill();
+            this._drawPieceWave(g, i, p, p.at, colour, { dpr, width, mid, peakFns });
+            if (p.id === selectedId) {
+                g.strokeStyle = '#14212c';
+                g.lineWidth = 2;
+                roundRect(g, x0 + 1, 3, Math.max(1, x1 - x0 - 2), height - 6, 4);
+                g.stroke();
+            }
+            const speed = p.src === 'track' ? 1 : this.renders[p.src]?.speed;
+            if (speed && speed !== 1 && x1 - x0 > 34) {
+                g.font = '600 10.5px "IBM Plex Sans", system-ui, sans-serif';
+                g.textBaseline = 'top';
+                const text = `${speed.toFixed(2)}x`;
+                const w = g.measureText(text).width + 8;
+                g.fillStyle = 'rgba(255, 255, 255, 0.88)';
+                g.fillRect(Math.max(0, x0) + 3, 5, w, 14);
+                g.fillStyle = '#14212c';
+                g.fillText(text, Math.max(0, x0) + 7, 7);
             }
         }
 
-        // Deleted pieces: hatched, and their waveform drawn faint.
-        const track = isStem ? -1 : this.tracks[i].index;
-        const deleted = isStem ? [] : this.cuts.deleted.filter(d => d.track === track);
-        const isCut = t => deleted.some(d => t * 1000 >= d.start_ms && t * 1000 < d.end_ms);
-        for (const d of deleted) {
-            const x0 = msToX(d.start_ms), x1 = msToX(d.end_ms);
-            if (x1 < 0 || x0 > width) continue;
-            g.save();
-            g.beginPath();
-            g.rect(x0, 2, x1 - x0, height - 4);
-            g.clip();
-            g.fillStyle = 'rgba(20, 33, 44, 0.05)';
-            g.fillRect(x0, 2, x1 - x0, height - 4);
-            g.strokeStyle = 'rgba(20, 33, 44, 0.16)';
-            g.lineWidth = 1;
-            for (let x = x0 - height; x < x1; x += 7) { g.beginPath(); g.moveTo(x, height); g.lineTo(x + height, 0); g.stroke(); }
-            g.restore();
+        // Cuts: a dashed line with a notch at the top, at every edge the scissor made.
+        g.strokeStyle = CUT_COLOUR;
+        g.fillStyle = CUT_COLOUR;
+        g.lineWidth = 1;
+        g.setLineDash([3, 3]);
+        for (const p of list) {
+            if (carrying && carrying.id === p.id) continue;
+            for (const [on, sample] of [[p.fade_in, p.at], [p.fade_out, endOf(p)]]) {
+                if (!on) continue;
+                const x = Math.round(sampleToX(sample)) + 0.5;
+                if (x < 0 || x > width) continue;
+                g.beginPath(); g.moveTo(x, 2); g.lineTo(x, height - 2); g.stroke();
+                g.beginPath(); g.moveTo(x - 4, 0); g.lineTo(x + 4, 0); g.lineTo(x, 5); g.fill();
+            }
+        }
+        g.setLineDash([]);
+
+        this._drawOverlaps(g, this.overlaps.filter(r => r.track === this.tracks[i].index), msToX, height);
+
+        // Audio running past TCR OUT (the slot moved with its line)
+        g.fillStyle = OVERRUN;
+        for (const line of lines) {
+            if (line.deleted || !line.overrun_ms) continue;
+            const slotEnd = line.end_ms + (line.shift_ms || 0);
+            const x0 = msToX(Math.max(slotEnd, line.audio_start_ms));
+            g.fillRect(x0, height - 4, Math.max(2, msToX(line.audio_end_ms) - x0), 3);
         }
 
-        // Waveform: max peak per device-pixel column. Square-root scaling keeps quiet speech visible.
-        const peakOf = this._peakFn(i);
-        const columns = Math.round(width * dpr);
-        const secondsPerColumn = span / columns;
-        const faint = rgba(colour, 0.25);
-        for (let c = 0; c < columns; c++) {
-            const t0 = start + c * secondsPerColumn;
-            const peak = peakOf(t0, t0 + secondsPerColumn);
-            if (peak < 2) continue;
-            const h = Math.sqrt(peak / 255) * (mid - 5);
-            g.fillStyle = deleted.length && isCut(t0) ? faint : colour;
-            g.fillRect(c / dpr, mid - h, 1 / dpr, h * 2);
+        // The piece in hand: see-through, under the pointer; where it will land if that differs.
+        if (carrying) {
+            const p = this._piece(key, carrying.id);
+            if (p) {
+                const size = length(p);
+                const gx0 = sampleToX(carrying.at), gx1 = sampleToX(carrying.at + size);
+                const blocked = carrying.land === null;
+                g.save();
+                g.globalAlpha = 0.45;
+                g.fillStyle = blocked ? 'rgba(224, 49, 49, 0.25)' : rgba(colour, 0.22);
+                roundRect(g, gx0, 2, Math.max(1, gx1 - gx0), height - 4, 4);
+                g.fill();
+                this._drawPieceWave(g, i, p, carrying.at, blocked ? '#e03131' : colour, { dpr, width, mid, peakFns });
+                g.restore();
+                g.strokeStyle = blocked ? '#e03131' : '#14212c';
+                g.lineWidth = 1.5;
+                roundRect(g, gx0 + 0.75, 2.75, Math.max(1, gx1 - gx0 - 1.5), height - 5.5, 4);
+                g.stroke();
+                if (!blocked && carrying.land !== carrying.at) {
+                    const lx0 = sampleToX(carrying.land), lx1 = sampleToX(carrying.land + size);
+                    g.setLineDash([5, 3]);
+                    g.strokeStyle = '#2b8a3e';
+                    g.lineWidth = 2;
+                    roundRect(g, lx0 + 1, 3, Math.max(1, lx1 - lx0 - 2), height - 6, 4);
+                    g.stroke();
+                    g.setLineDash([]);
+                }
+            }
         }
 
-        // Overlaps with the original dialogue: red over the track's audio, and over the stem where it
-        // collides with any track. Drawn on top of the waveform so they can't be missed.
-        const hits = isStem ? this.overlaps : this.overlaps.filter(r => r.track === track);
-        for (const r of hits) {
+        // The scissor's cut line under the pointer: solid and labelled when it snaps to an edge.
+        if (this.hover && this.hover.lane === i) {
+            const x = Math.round(sampleToX(this.hover.at)) + 0.5;
+            g.strokeStyle = this.hover.snapped ? '#d6336c' : CUT_COLOUR;
+            g.lineWidth = this.hover.snapped ? 2 : 1;
+            if (!this.hover.snapped) g.setLineDash([3, 2]);
+            g.beginPath(); g.moveTo(x, 0); g.lineTo(x, height); g.stroke();
+            g.setLineDash([]);
+            if (this.hover.snapped) {
+                g.font = '600 10.5px "IBM Plex Sans", system-ui, sans-serif';
+                g.textBaseline = 'bottom';
+                g.fillStyle = '#d6336c';
+                const text = this.hover.snapped === 'start' ? 'start' : 'end';
+                const w = g.measureText(text).width;
+                g.fillText(text, this.hover.snapped === 'start' ? x + 4 : x - w - 4, height - 4);
+            }
+        }
+    }
+
+    /** Overlaps with the original dialogue: red, on top of the waveform so they can't be missed. */
+    _drawOverlaps(g, regions, msToX, height) {
+        const width = g.canvas.width;
+        for (const r of regions) {
             const x0 = msToX(r.start_ms), x1 = msToX(r.end_ms);
             if (x1 < 0 || x0 > width) continue;
             g.fillStyle = 'rgba(224, 49, 49, 0.22)';
@@ -675,33 +988,15 @@ export class LaneView {
             g.fillStyle = '#e03131';
             g.fillRect(x0, 2, Math.max(2, x1 - x0), 3);
         }
-
-        // Splits: a dashed line with a notch at the top, on this lane only.
-        g.strokeStyle = '#14212c';
-        g.fillStyle = '#14212c';
-        g.lineWidth = 1;
-        g.setLineDash([3, 3]);
-        for (const ms of isStem ? [] : this._pointsOn(i)) {
-            const x = Math.round(msToX(ms)) + 0.5;
-            if (x < 0 || x > width) continue;
-            g.beginPath(); g.moveTo(x, 2); g.lineTo(x, height - 2); g.stroke();
-            g.beginPath(); g.moveTo(x - 4, 0); g.lineTo(x + 4, 0); g.lineTo(x, 5); g.fill();
-        }
-        g.setLineDash([]);
-
-        // Audio running past TCR OUT
-        g.fillStyle = OVERRUN;
-        for (const line of lines) {
-            if (!line.overrun_ms) continue;
-            const x0 = msToX(Math.max(line.end_ms, line.audio_start_ms));
-            g.fillRect(x0, height - 4, Math.max(2, msToX(line.audio_end_ms) - x0), 3);
-        }
     }
 
     destroy() {
         this._closeMenu();
+        this.cancelCarry();
+        document.removeEventListener('keydown', this._onKey, true);
         this._resizeObserver.disconnect();
         cancelAnimationFrame(this._scrubFrame);
+        cancelAnimationFrame(this._edgeFrame);
         this.root.replaceChildren();
     }
 }

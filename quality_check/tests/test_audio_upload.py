@@ -140,8 +140,16 @@ class AudioUploadTests(unittest.TestCase):
         response = self.client.post(f"/session/{sid}/lines/1", json={"text": "Changed"})
         self.assertEqual(response.status_code, 409)
         self.assertIn("AD tool's tracks", response.get_json()["error"])
-        self.assertEqual(self.client.post(f"/session/{sid}/lines/1/speed", json={"speed": 1.1}).status_code, 409)
         self.assertEqual(self.client.get(f"/session/{sid}/export").status_code, 409)
+        # Its pieces can still be edited: found to the sample, re-timed from the track itself.
+        edit = self.client.get(f"/session/{sid}").get_json()["edit"]
+        self.assertEqual(edit["rows"]["0"]["1"], [1000 * RATE // 1000, 2800 * RATE // 1000])
+        self.assertEqual(edit["rows"]["0"]["2"], [5000 * RATE // 1000, 7500 * RATE // 1000])
+        self.assertEqual(edit["rows"]["1"]["3"], [6480 * RATE // 1000, 7900 * RATE // 1000])
+        response = self.client.post(f"/session/{sid}/renders", json={"track": 0, "row": 1, "speed": 1.25,
+                                                                   "start": 24000, "end": 67200})
+        self.assertEqual(response.status_code, 201, response.get_json())
+        self.assertEqual(response.get_json()["render"]["source"], "track")
 
     def test_audio_without_a_script(self):
         files = [("audio/dub_mix.wav", track_wav(4000, [(500, 1500)])), ("__MACOSX/audio/._dub_mix.wav", b"x"),

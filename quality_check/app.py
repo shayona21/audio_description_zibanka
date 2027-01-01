@@ -17,11 +17,14 @@ server, or its ZIP uploaded: "Upload Dubbing zip"), or the AD tool's ZIP ("Uploa
   GET  /session/<id>              record plus live dubbing progress (polled by the page)
   POST /session/<id>/retry        after an error, resume (generated: from the failed line)
   POST /session/<id>/lines/<row>  edit a line's text and re-dub it; only changed tracks are rebuilt
-  POST /session/<id>/lines/<row>/speed   set one line's speed (0.80x to 1.20x) from its take
   GET  /session/<id>/export       download the reviewed episode (AD version 2 layout + edited Excel)
   GET  /session/<id>/video | tracks/<n>.wav | peaks.json    media for the review screen
-  POST /session/<id>/cuts         the scissor tool's splits and deleted pieces (the page sends them all)
-  GET  /session/<id>/audio.wav    every track mixed into one WAV, deleted pieces silenced
+  POST /session/<id>/edit         the edit: every track's snippets (cut, moved, re-timed) and the
+                                  loudness adjustment; the page sends it all (see snippets.py)
+  POST /session/<id>/renders      one piece re-timed (0.5x to 2.0x) -> a render the edit can use
+  GET  /session/<id>/renders/<r>.wav
+  POST /session/<id>/normalize    measure the tracks against the video (or vocal stem); GET: the result
+  GET  /session/<id>/audio.wav    every track as edited, mixed into one WAV
   GET  /stems                     vocal stems in the shared Google Drive folder (if set up)
   POST /session/<id>/stem         the original vocal stem, uploaded (or {"drive_id"} from Drive)
   GET  /session/<id>/stem.wav | stem_peaks.json; DELETE /session/<id>/stem
@@ -45,15 +48,17 @@ from dotenv import dotenv_values
 from flask import Flask, abort, jsonify, render_template, request, send_file
 
 from v2.app import start_cleanup_thread   # same hourly cleanup loop as AD version 2
-from v2.audio_speed import MAX_FIT_SPEED, MIN_FIT_SPEED, check_ffmpeg, sig, validate_speed
+from v2.audio_speed import check_ffmpeg
 from v2.excel_parser import SUPPORTED_FPS, parse_excel
 from v2.exporter import episode_tag
 from v2.models import DialogueRow
 from v2.tts_client import ElevenLabsClient
 
-from . import cuts as cutting
-from .dubbing import (DubCancelled, DubError, assemble, clip_lengths, dub_episode, import_clips, regenerate_line,
-                      set_line_speed)
+from . import loudness
+from . import snippets as editing
+from . import speed_render
+from .dubbing import (DubCancelled, DubError, assemble, clip_lengths, dub_episode, import_clips, peaks_for,
+                      regenerate_line, take_path)
 from .episode import summarize_episode
 from .exporting import build_export
 from .importing import RunError, V2Run
@@ -79,6 +84,8 @@ ROWS_FILE = "rows.json"                     # an imported run's (or uploaded aud
 V2_OUTPUT = "AD_v2_output.zip"              # V2 writes each run's ZIP under this name in its job folder
 MAX_LISTED_RUNS = 30
 MAX_LINE_CHARS = 1500
+MAX_RENDERS = 500                           # re-timed pieces kept per session
+RENDER_ID = re.compile(r"v[0-9a-f]{12}")
 HERE = Path(__file__).resolve().parent
 
 
@@ -151,6 +158,43 @@ def create_app(config=None):
             save_record(record)
             return record
 
+    # ------------------------------------------------------------------ the edit (snippets.py)
+    def pad_for(record):
+        """How far past a line's reported audio its real edges are looked for: dubbed lines are
+        placed exactly; uploaded audio's lines were measured from 10 ms peaks."""
+        return editing.AUDIO_PAD_MS if record.get("source") == "audio" else editing.DUB_PAD_MS
+
+    def fresh_edit(session_id, record, audio, tracks=None):
+        return editing.initial_edit(runtime / session_id, audio, pad_for(record), tracks=tracks)
+
+    def ensure_edit(session_id):
+        """The record, with its edit built if it has none yet: sessions made before snippets (their
+        scissor cuts carried over) or whose build finished without one."""
+        record = load_record(session_id)
+        if record.get("edit") or not record.get("audio") or record.get("status") != "dubbed":
+            return record
+        edit = fresh_edit(session_id, record, record["audio"])
+        edit = editing.migrate_cuts(edit, record.get("cuts"), edit["rate"])
+        with lock:
+            record = load_record(session_id)
+            if not record.get("edit"):          # another request may have built it meanwhile
+                record.update(edit=edit, renders=record.get("renders") or {})
+                record.pop("cuts", None)
+                save_record(record)
+        return record
+
+    def timeline_limit(record):
+        """The last sample a piece may reach: the longest track (or the episode) plus some slack,
+        so a line slowed down at the very end still fits."""
+        edit = record["edit"]
+        rate = edit["rate"]
+        longest = max([*edit["frames"].values(), record["audio"]["duration_ms"] * rate // 1000])
+        return longest + editing.TIMELINE_SLACK_S * rate
+
+    def public_render(session_id, rid, info):
+        return {key: info[key] for key in ("track", "base_start", "base_end", "speed", "frames", "source")} | {
+            "url": f"/session/{session_id}/renders/{rid}.wav"}
+
     def public(record):
         """The record plus live job progress and the URLs the page needs."""
         sid = record["session_id"]
@@ -163,7 +207,13 @@ def create_app(config=None):
         if job:
             out["progress"] = {k: job[k] for k in ("phase", "done", "total", "current")}
         out["video_url"] = f"/session/{sid}/video" if record.get("video") else None
-        out["cuts"] = record.get("cuts") or cutting.empty()
+        out.pop("cuts", None)        # the old scissor format: turned into the edit when the session opens
+        out["renders"] = {rid: public_render(sid, rid, info) for rid, info in (record.get("renders") or {}).items()}
+        if record.get("edit") and record.get("audio"):
+            out["edit_limit"] = timeline_limit(record)
+        measuring = jobs.get(f"{sid}:loudness")
+        out["loudness"] = ({"status": "measuring", "phase": measuring.get("phase", "")} if measuring
+                           else record.get("loudness"))
         stem = record.get("stem")
         if stem:
             stem = dict(stem)
@@ -358,13 +408,6 @@ def create_app(config=None):
         finally:
             session_lock.release()
 
-    def cuts_after_change(record, audio, changed, row_number, moved):
-        """Cuts kept after a line changed: none where the line's (or a moved line's) audio was or is now."""
-        rows = {row_number} | {m["row"] for m in moved if "row" in m}
-        spans = [(line["audio_start_ms"], line["audio_end_ms"])
-                 for lines in (record["audio"]["lines"], audio["lines"]) for line in lines if line["row"] in rows]
-        return cutting.prune(record.get("cuts"), set(changed), spans)
-
     def episode_rows(record):
         """Script rows with the text edits applied (the Excel itself is never changed). An imported
         run's rows were taken from its report and saved with the session."""
@@ -403,7 +446,9 @@ def create_app(config=None):
                                                report=lambda **state: job.update(state),
                                                cancelled=lambda: job["cancel"])
                     takes = {str(row): info for row, info in takes.items()}
-                changes = dict(status="dubbed", audio=audio, error=None, failed_row=None)
+                job.update(phase="building", current="Finding each line's audio")
+                changes = dict(status="dubbed", audio=audio, error=None, failed_row=None,
+                               edit=fresh_edit(session_id, record, audio), renders={})
                 if takes is not None:
                     changes["takes"] = takes
                 update_record(session_id, **changes)
@@ -462,8 +507,11 @@ def create_app(config=None):
                 audio = build_review(folder, labels, rows, record.get("script_kind") or "ad", record["fps"],
                                      report=lambda **state: job.update(state))
                 summary = audio_summary(title, labels, audio["lines"], record["fps"])
-                update_record(session_id, status="dubbed", audio=audio, summary=summary, title=title, error=None)
+                job.update(current="Finding each piece of audio")
+                edit = fresh_edit(session_id, record, audio)
                 shutil.rmtree(folder / "uploads", ignore_errors=True)   # the converted tracks are kept
+                update_record(session_id, status="dubbed", audio=audio, summary=summary, title=title, error=None,
+                              edit=edit, renders={})
                 job.update(phase="done")
             except Exception as exc:  # a bad ZIP, unreadable audio, disk full...: report, never crash silently
                 if folder.exists():
@@ -477,8 +525,8 @@ def create_app(config=None):
     # ------------------------------------------------------------------ pages and endpoints
     @app.get("/")
     def index():
-        return render_template("index.html", frame_rates=SUPPORTED_FPS, min_speed=MIN_FIT_SPEED,
-                               max_speed=MAX_FIT_SPEED, has_ffmpeg=shutil.which("ffmpeg") is not None,
+        return render_template("index.html", frame_rates=SUPPORTED_FPS, min_speed=speed_render.MIN_SPEED,
+                               max_speed=speed_render.MAX_SPEED, has_ffmpeg=shutil.which("ffmpeg") is not None,
                                max_video_mb=MAX_VIDEO_BYTES // MB, max_script_mb=MAX_SCRIPT_BYTES // MB,
                                max_zip_mb=MAX_ZIP_BYTES // MB, max_stem_mb=MAX_STEM_BYTES // MB,
                                audio_types=AUDIO_TYPES, drive_ready=drive is not None)
@@ -772,6 +820,8 @@ def create_app(config=None):
 
     @app.get("/session/<session_id>")
     def session_info(session_id):
+        session_dir(session_id)
+        ensure_edit(session_id)
         with lock:
             record = load_record(session_id)
         return jsonify(public(record))
@@ -799,6 +849,7 @@ def create_app(config=None):
             raise UploadError("The line can't be empty.")
         if len(text) > MAX_LINE_CHARS:
             raise UploadError(f"The line is longer than {MAX_LINE_CHARS} characters.")
+        ensure_edit(session_id)
         with line_change(session_id) as record:
             rows, summary = episode_rows(record)
             original = next((row for row in rows if row.row_number == row_number), None)
@@ -820,44 +871,27 @@ def create_app(config=None):
             speeds = dict(record.get("line_speeds") or {})
             speeds.pop(str(row_number), None)  # a new take plays at its own fit speed
             takes = dict(record.get("takes") or {}, **{str(row_number): take})
-            record = update_record(session_id, audio=audio, edits=edits, line_speeds=speeds, takes=takes,
-                                   cuts=cuts_after_change(record, audio, changed, row_number, moved))
-        return jsonify(dict(public(record), changed_tracks=changed, moved=moved, row=row_number))
-
-    @app.post("/session/<session_id>/lines/<int:row_number>/speed")
-    def line_speed(session_id, row_number):
-        """Set one line's speed (relative to the natural take), keeping its start time. No ElevenLabs
-        request. Choosing the line's fit speed goes back to pass 2's result."""
-        session_dir(session_id)
-        body = request.get_json(silent=True) or {}
-        try:
-            speed = sig(validate_speed(body.get("speed")))
-        except ValueError as exc:
-            raise UploadError(f"{exc}.") from None
-        with line_change(session_id) as record:
-            rows, summary = episode_rows(record)
-            if not any(row.row_number == row_number for row in rows):
-                abort(404)
-            key = str(row_number)
-            take = take_info(record, key)
-            try:
-                audio, changed, moved = set_line_speed(runtime / session_id, rows, summary, record["fps"],
-                                                       row_number, speed, record["audio"])
-            except RuntimeError as exc:  # FFmpeg missing or failed
-                raise UploadError(str(exc), 503) from None
-            speeds = dict(record.get("line_speeds") or {})
-            if speed == take["fit_speed"]:
-                speeds.pop(key, None)
-            else:
-                speeds[key] = speed
-            record = update_record(session_id, audio=audio, line_speeds=speeds,
-                                   cuts=cuts_after_change(record, audio, changed, row_number, moved))
-        return jsonify(dict(public(record), changed_tracks=changed, moved=moved, row=row_number))
+            # Pieces on the rebuilt tracks are found again in the new audio (outside the lock: it
+            # reads the tracks), then merged with the latest saved edit, so nothing saved while the
+            # line was being dubbed is lost.
+            fresh = fresh_edit(session_id, record, audio, tracks=set(changed))
+            with lock:
+                latest = load_record(session_id)
+                renders = {rid: dict(info) for rid, info in (latest.get("renders") or {}).items()}
+                edit, dropped, homeless = editing.reconcile(latest["edit"], fresh, renders, row_number)
+                for rid in dropped:
+                    renders.pop(rid, None)
+                    (runtime / session_id / "renders" / f"{rid}.wav").unlink(missing_ok=True)
+                latest.update(audio=audio, edits=edits, line_speeds=speeds, takes=takes, edit=edit, renders=renders)
+                save_record(latest)
+                record = latest
+        return jsonify(dict(public(record), changed_tracks=changed, moved=moved, row=row_number, homeless=homeless))
 
     @app.get("/session/<session_id>/export")
     def export(session_id):
         """Package the episode as reviewed. Waits for no one: refuses while a line is being changed."""
         folder = session_dir(session_id)
+        ensure_edit(session_id)
         with line_change(session_id) as record:
             rows, _summary = episode_rows(record)
             info = build_export(folder, record, rows, folder / "export.zip")
@@ -913,36 +947,187 @@ def create_app(config=None):
         response.headers["Cache-Control"] = "no-cache"  # tracks are rebuilt after line edits
         return response
 
-    # ------------------------------------------------------------------ scissor cuts and the one-file download
-    @app.post("/session/<session_id>/cuts")
-    def save_cuts(session_id):
-        record = load_record(session_id)
-        if not record.get("audio"):
+    # ------------------------------------------------------------------ the edit and the one-file download
+    def edited_record(session_id):
+        record = ensure_edit(session_id)
+        if not record.get("edit"):
             raise UploadError("The audio is not ready yet.", 409)
+        return record
+
+    @app.post("/session/<session_id>/edit")
+    def save_edit(session_id):
+        session_dir(session_id)
+        edited_record(session_id)
+        body = request.get_json(silent=True)
+        with lock:
+            record = load_record(session_id)
+            try:
+                clean = editing.validate(body, record["edit"], record.get("renders") or {}, timeline_limit(record))
+            except editing.StaleEdit as exc:
+                return jsonify(error=str(exc), stale=True, edit=record["edit"],
+                               renders={rid: public_render(session_id, rid, info)
+                                        for rid, info in (record.get("renders") or {}).items()}), 409
+            except editing.EditError as exc:
+                raise UploadError(str(exc)) from None
+            record["edit"] = clean
+            save_record(record)
+        return jsonify(edit=clean)
+
+    @app.post("/session/<session_id>/renders")
+    def make_render(session_id):
+        """Re-time one piece: ``{"track", "start", "end", "speed", "row"}``, where start and end are
+        the stretch of the track as built (samples). The edit is changed by the page afterwards."""
+        folder = session_dir(session_id)
+        record = edited_record(session_id)
+        body = request.get_json(silent=True) or {}
+        edit = record["edit"]
+        key = str(body.get("track"))
+        if key not in edit["tracks"]:
+            raise UploadError("Choose a piece on one of this episode's tracks.")
+        start, end = body.get("start"), body.get("end")
+        if not all(isinstance(v, int) and not isinstance(v, bool) for v in (start, end)) \
+                or not 0 <= start < end <= edit["frames"][key]:
+            raise UploadError("That piece is outside its track.")
         try:
-            clean = cutting.normalize(request.get_json(silent=True), len(record["audio"]["tracks"]),
-                                      record["audio"]["duration_ms"])
-        except cutting.CutError as exc:
-            raise UploadError(str(exc)) from None
-        update_record(session_id, cuts=clean)
-        return jsonify(cuts=clean)
+            speed = speed_render.validate(body.get("speed"))
+        except ValueError as exc:
+            raise UploadError(f"{exc}.") from None
+        if speed == 1.0:
+            raise UploadError("1.0x is the audio as it is: nothing to change.")
+        if len(record.get("renders") or {}) >= MAX_RENDERS:
+            raise UploadError("This episode has had too many speed changes. Export it and start a new review "
+                              "to change more.", 409)
+        row = body.get("row")
+        if row is not None and (not isinstance(row, int) or isinstance(row, bool) or str(row) not in edit["rows"][key]):
+            row = None
+        rate = edit["rate"]
+        take = take_path(folder, row) if row is not None else None
+        # A whole dubbed line is re-timed from its take (what ElevenLabs returned), so it sounds as if
+        # it had been generated at the new speed; anything else from the track as built.
+        if take is not None and record.get("source") != "audio" and take.is_file() \
+                and edit["rows"][key][str(row)] == [start, end]:
+            source, wav = "take", take.read_bytes()
+            effective = (record.get("line_speeds") or {}).get(str(row), take_info(record, str(row))["fit_speed"]) * speed
+        else:
+            with editing.open_wav(folder / "tracks" / f"{key}.wav") as track:
+                samples = editing.read_frames(track, start, end - start)
+            source, wav, effective = "track", speed_render.wav_bytes(editing.little_endian(samples), rate), speed
+        try:
+            samples = speed_render.retime(wav, effective, rate)
+        except speed_render.SpeedError as exc:
+            raise UploadError(str(exc), 503 if "not installed" in str(exc) else 422) from None
+        rid = f"v{uuid.uuid4().hex[:12]}"
+        (folder / "renders").mkdir(exist_ok=True)
+        frames = speed_render.write_render(samples, rate, folder / "renders" / f"{rid}.wav")
+        info = {"track": int(key), "base_start": start, "base_end": end, "speed": speed, "frames": frames,
+                "source": source, "row": row}
+        with lock:
+            latest = load_record(session_id)
+            latest.setdefault("renders", {})[rid] = info
+            save_record(latest)
+        return jsonify(id=rid, render=public_render(session_id, rid, info),
+                       peaks=peaks_for(folder / "renders" / f"{rid}.wav")), 201
+
+    @app.get("/session/<session_id>/renders/<render_id>.wav")
+    def render_audio(session_id, render_id):
+        folder = session_dir(session_id)
+        if not RENDER_ID.fullmatch(render_id) or not (folder / "renders" / f"{render_id}.wav").is_file():
+            abort(404)
+        return send_file(folder / "renders" / f"{render_id}.wav", mimetype="audio/wav", conditional=True,
+                         max_age=3600)   # a render never changes: its id is new for new audio
+
+    def mix_edited(folder, record, target, gain_db):
+        edit = record["edit"]
+        sources = [(folder / "tracks" / f"{key}.wav", snippets, folder / "renders")
+                   for key, snippets in edit["tracks"].items()]
+        frames = max([*edit["frames"].values(), editing.timeline_end(edit)])
+        editing.mix(sources, target, frames, edit["rate"], gain_db)
+
+    @app.post("/session/<session_id>/normalize")
+    def start_normalize(session_id):
+        """Measure the tracks as edited against the video's sound (or the vocal stem) in the background;
+        the page polls GET for the adjustment and applies it to the edit (so it can be undone)."""
+        folder = session_dir(session_id)
+        record = edited_record(session_id)
+        if not record.get("video"):
+            raise UploadError("Add the episode's video first: its sound is what the tracks are matched to.", 409)
+        key = f"{session_id}:loudness"
+        with lock:
+            if key in jobs:
+                return jsonify(loudness=public(load_record(session_id))["loudness"]), 202
+            job = {"phase": "Measuring"}
+            jobs[key] = job
+        stem = record.get("stem") or {}
+        use_stem = stem.get("status") == "ready" and (folder / "stem.wav").is_file()
+        kind = "AD tracks" if record.get("source") == "audio" else "dubbed tracks"
+
+        def finish(result):
+            try:
+                with lock:
+                    latest = load_record(session_id)
+                    latest["loudness"] = result
+                    save_record(latest)
+            except Exception:    # the session was deleted meanwhile
+                pass
+
+        def run():
+            try:
+                if use_stem:
+                    job["phase"] = "Measuring the vocal stem"
+                    reference = stem.get("loudness") or loudness.measure(folder / "stem.wav", "the vocal stem")
+                else:
+                    job["phase"] = "Measuring the video's sound"
+                    reference = (record["video"].get("loudness")
+                                 or loudness.measure(folder / record["video"]["file"], "the video's sound"))
+                with lock:       # remember it: the reference doesn't change until a new file replaces it
+                    latest = load_record(session_id)
+                    holder = latest.get("stem") if use_stem else latest.get("video")
+                    measured = stem if use_stem else record["video"]
+                    if holder is not None and all(holder.get(k) == measured.get(k)
+                                                  for k in ("name", "size", "version", "file")):
+                        holder["loudness"] = reference
+                        save_record(latest)
+                job["phase"] = f"Measuring the {kind}"
+                edit = load_record(session_id)["edit"]
+                temp = folder / "loudness.partial.wav"
+                try:
+                    mix_edited(folder, {"edit": edit}, temp, 0.0)
+                    dub = loudness.measure(temp, f"the {kind}")
+                finally:
+                    temp.unlink(missing_ok=True)
+                gain, held = loudness.suggest_gain(reference["lufs"], dub["lufs"], dub["peak_db"])
+                finish({"status": "done", "reference": "stem" if use_stem else "video",
+                        "reference_lufs": reference["lufs"], "dub_lufs": dub["lufs"], "dub_peak_db": dub["peak_db"],
+                        "gain_db": gain, "held_back": held, "base": edit["base"], "measured": time.time()})
+            except loudness.LoudnessError as exc:
+                finish({"status": "error", "error": str(exc)})
+            except Exception as exc:   # disk full, unreadable audio: say so, never fail silently
+                finish({"status": "error", "error": f"Measuring the loudness failed: {exc}"})
+            finally:
+                jobs.pop(key, None)
+
+        threading.Thread(target=run, name=f"loud-{session_id[:8]}", daemon=True).start()
+        return jsonify(loudness={"status": "measuring", "phase": job["phase"]}), 202
+
+    @app.get("/session/<session_id>/normalize")
+    def normalize_status(session_id):
+        session_dir(session_id)
+        with lock:
+            return jsonify(loudness=public(load_record(session_id))["loudness"])
 
     @app.get("/session/<session_id>/audio.wav")
     def download_audio(session_id):
-        """Every track (not the vocal stem) mixed into one WAV, with the deleted pieces silenced."""
+        """Every track (not the vocal stem) as edited, mixed into one WAV, with the loudness adjustment."""
         folder = session_dir(session_id)
+        edited_record(session_id)
         with lock:
             session_lock = line_locks.setdefault(session_id, threading.Lock())
         if not session_lock.acquire(blocking=False):   # a track may be half rebuilt
             raise UploadError("A line is being updated. Download again when it has finished.", 409)
         try:
             record = load_record(session_id)
-            if not record.get("audio"):
-                raise UploadError("The audio is not ready yet.", 409)
-            tracks = {t["index"]: folder / "tracks" / f"{t['index']}.wav" for t in record["audio"]["tracks"]}
-            ranges = {i: cutting.deleted_ranges(record.get("cuts"), i) for i in tracks}
             temp = folder / "download.partial.wav"
-            cutting.mix(tracks, temp, ranges)
+            mix_edited(folder, record, temp, record["edit"].get("gain_db", 0.0))
             temp.replace(folder / "download.wav")
         finally:
             session_lock.release()

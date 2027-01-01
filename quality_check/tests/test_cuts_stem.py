@@ -1,5 +1,5 @@
-"""Scissor cuts (saved, mixed into one WAV, applied in the export) and the original vocal stem
-(uploaded, or picked from Google Drive).
+"""The edit (pieces cut, deleted, moved; saved, mixed into one WAV, applied in the export), sessions
+saved with the old scissor cuts, and the original vocal stem (uploaded, or picked from Google Drive).
 
 Run from the repository root: python -m unittest discover -s quality_check/tests -t . -v
 """
@@ -15,7 +15,8 @@ import unittest
 import wave
 import zipfile
 
-from quality_check import cuts as cutting
+from quality_check import snippets as editing
+from quality_check.tests import edit_helpers as edits
 from quality_check.tests.helpers import ONE_EPISODE, dub_zip
 from quality_check.tests.test_audio_upload import AD_SCRIPT, MAIN, OVERLAP, track_wav
 from quality_check.tests.test_upload import make_client
@@ -106,31 +107,65 @@ class Base(unittest.TestCase):
         self.assertEqual(record["status"], "dubbed", record.get("error"))
         return sid
 
-    def save_cuts(self, sid, cuts):
-        return self.client.post(f"/session/{sid}/cuts", json=cuts)
+    def edit(self, sid):
+        return self.client.get(f"/session/{sid}").get_json()["edit"]
+
+    def save(self, sid, edit):
+        return edits.save(self.client, sid, edit)
 
 
-class CutTests(Base):
-    def test_cuts_are_validated_and_saved(self):
+S = RATE // 1000      # samples per ms
+
+
+class EditTests(Base):
+    def test_every_line_is_one_piece_found_to_the_sample(self):
         sid = self.ad_session()
-        self.assertEqual(self.client.get(f"/session/{sid}").get_json()["cuts"], {"points": [], "deleted": []})
-        cuts = {"points": [{"track": 0, "ms": 2000}, {"track": 0, "ms": 1500}],
-                "deleted": [{"track": 0, "start_ms": 1500, "end_ms": 2000.4}]}
-        response = self.save_cuts(sid, cuts)
-        self.assertEqual(response.status_code, 200, response.get_json())
-        saved = self.client.get(f"/session/{sid}").get_json()["cuts"]
-        self.assertEqual(saved["points"], [{"track": 0, "ms": 1500}, {"track": 0, "ms": 2000}])
-        self.assertEqual(saved["deleted"], [{"track": 0, "start_ms": 1500, "end_ms": 2000}])
-        for bad, text in ((
-                {"points": [{"track": 5, "ms": 10}]}, "not in this episode"),
-                ({"deleted": [{"track": 0, "start_ms": 900, "end_ms": 800}]}, "end after"),
-                ({"points": [{"track": 0, "ms": -5}]}, "outside"),
-                ({"points": "x"}, "lists")):
-            response = self.save_cuts(sid, bad)
-            self.assertEqual(response.status_code, 400)
-            self.assertIn(text, response.get_json()["error"])
+        edit = self.edit(sid)
+        self.assertEqual((edit["version"], edit["rate"], edit["gain_db"]), (1, RATE, 0.0))
+        main = [(s["start"], s["end"], s["at"], s["row"]) for s in edits.pieces(edit, 0)]
+        self.assertEqual(main, [(1000 * S, 2800 * S, 1000 * S, 1), (5000 * S, 7500 * S, 5000 * S, 2)])
+        self.assertEqual(edit["rows"]["0"]["4"], [10000 * S, 10000 * S])   # no sound: no piece, slot free
+        self.assertEqual(edit["frames"], {"0": 12 * RATE, "1": 12 * RATE})
+        self.assertNotIn("cuts", self.client.get(f"/session/{sid}").get_json())
 
-    def test_one_file_download_mixes_tracks_and_silences_deleted_pieces(self):
+    def test_edits_are_validated(self):
+        sid = self.ad_session()
+        edit = self.edit(sid)
+        self.assertEqual(self.save(sid, edit).status_code, 200)
+        first = edits.pieces(edit, 0)[0]
+        second = edits.pieces(edit, 0)[1]
+        bad = []
+        bad.append((edits.move(edit, 0, first["id"], second["at"] + 10), "same time"))
+        bad.append((edits.move(edit, 0, first["id"], -1), "outside"))
+        twin = edits.split(edit, 0, 1500 * S)
+        twin["tracks"]["0"][1]["id"] = twin["tracks"]["0"][0]["id"]
+        bad.append((twin, "same id"))
+        reuse = __import__("copy").deepcopy(edit)
+        reuse["tracks"]["0"].append(dict(first, id="again", at=9000 * S))
+        bad.append((reuse, "used twice"))
+        big = __import__("copy").deepcopy(edit)
+        big["tracks"]["0"][0]["end"] = 13 * RATE
+        bad.append((big, "outside"))
+        half = __import__("copy").deepcopy(edit)
+        half["tracks"]["0"][0]["at"] = 1.5
+        bad.append((half, "whole"))
+        louder = dict(edit, gain_db=30)
+        bad.append((louder, "loudness"))
+        missing = dict(edit, tracks={"0": edit["tracks"]["0"]})
+        bad.append((missing, "track"))
+        far = edits.move(edit, 0, first["id"], 12 * RATE + 61 * RATE)
+        bad.append((far, "outside"))
+        for payload, text in bad:
+            response = self.save(sid, payload)
+            self.assertEqual(response.status_code, 400, (text, response.get_json()))
+            self.assertIn(text, response.get_json()["error"].lower(), text)
+        self.assertEqual(self.save(sid, "nonsense").status_code, 400)
+        # A stale page (its base is from before a rebuild) is told so and handed the latest edit.
+        response = self.save(sid, dict(edit, base="000000000000"))
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.get_json()["edit"]["base"], edit["base"])
+
+    def test_one_file_download_plays_the_edit(self):
         sid = self.ad_session()
         whole, rate = samples(self.client.get(f"/session/{sid}/audio.wav").data)
         self.assertEqual((rate, len(whole)), (RATE, 12 * RATE))
@@ -138,17 +173,41 @@ class CutTests(Base):
         self.assertGreater(loud(whole, rate, 6600, 7400), 8000)        # main and overlap together
         self.assertEqual(loud(whole, rate, 3500, 4500), 0)             # nothing there
 
-        # Split main's first line at 1.5 s and 2.0 s and delete the middle piece.
-        self.save_cuts(sid, {"points": [{"track": 0, "ms": 1500}, {"track": 0, "ms": 2000}],
-                             "deleted": [{"track": 0, "start_ms": 1500, "end_ms": 2000}]})
+        # Unedited, the download is the tracks mixed, sample for sample.
+        main, _ = samples(self.runtime / sid / "tracks" / "0.wav")
+        over, _ = samples(self.runtime / sid / "tracks" / "1.wav")
+        self.assertEqual(list(whole), [max(-32768, min(32767, a + b)) for a, b in zip(main, over)])
+
+        # Cut main's first line at 1.5 s and 2.0 s and delete the middle piece: it is gone, not quiet.
+        edit = edits.split(edits.split(self.edit(sid), 0, 1500 * S), 0, 2000 * S)
+        edit = edits.delete(edit, 0, 1750 * S)
+        self.assertEqual(self.save(sid, edit).status_code, 200)
         response = self.client.get(f"/session/{sid}/audio.wav")
         self.assertEqual(response.headers["Content-Disposition"], "attachment; filename=Raktanchal_EP7_qc.wav")
         cut, rate = samples(response.data)
-        self.assertEqual(loud(cut, rate, 1510, 1990), 0)               # silenced
+        self.assertEqual(loud(cut, rate, 1500, 2000), 0)               # nothing left, not even a sample
         self.assertGreater(loud(cut, rate, 1200, 1490), 8000)          # before the piece
         self.assertGreater(loud(cut, rate, 2010, 2700), 8000)          # after it
-        self.assertLess(loud(cut, rate, 1497, 1500), 9000 * 0.8)       # fades out, no click
+        self.assertLess(loud(cut, rate, 1499, 1500), 9000 * 0.3)       # fades out, no click
+        self.assertLess(loud(cut, rate, 2000, 2000 + 1), 9000 * 0.3)   # and back in
         self.assertEqual(cut[RATE * 7], whole[RATE * 7])               # the rest untouched
+
+        # Move the piece after the cut to 9 s: it plays there, and where it was is silent.
+        piece = edits.piece_at(self.edit(sid), 0, 2400 * S)
+        self.assertEqual(self.save(sid, edits.move(self.edit(sid), 0, piece["id"], 9000 * S)).status_code, 200)
+        moved, rate = samples(self.client.get(f"/session/{sid}/audio.wav").data)
+        self.assertEqual(loud(moved, rate, 2000, 4900), 0)
+        fade = editing.FADE_MS * S                                     # it fades in where it was cut
+        self.assertEqual(list(moved[9000 * S + fade:9000 * S + 800 * S]), list(main[2000 * S + fade:2800 * S]))
+        self.assertEqual(moved[9000 * S], 0)
+        self.assertEqual(len(moved), 12 * RATE)
+
+    def test_gain_applies_to_the_download(self):
+        sid = self.ad_session(script=False)
+        edit = dict(self.edit(sid), gain_db=-6.0)
+        self.assertEqual(self.save(sid, edit).status_code, 200)
+        quiet, rate = samples(self.client.get(f"/session/{sid}/audio.wav").data)
+        self.assertAlmostEqual(loud(quiet, rate, 1200, 1800), 9000 * 10 ** (-6 / 20), delta=2)
 
     def test_stem_is_never_in_the_download(self):
         sid = self.ad_session(script=False)
@@ -159,24 +218,24 @@ class CutTests(Base):
         self.wait(sid, lambda r: r["stem"]["status"] == "ready")
         self.assertEqual(self.client.get(f"/session/{sid}/audio.wav").data, before)
 
-    def test_silence_helper_handles_chunk_edges(self):
-        rate = 1000
-        data = array("h", [1000] * 100).tobytes()
-        # A piece 40..60 ms seen from a chunk that starts at frame 50: only its second half is in it.
-        out = array("h")
-        out.frombytes(cutting._silence(data, 50, [(40, 60)], rate))
-        self.assertEqual(list(out[:10]), [0] * 10)
-        self.assertEqual(out[20], 1000)
-        self.assertEqual(cutting.deleted_ranges({"points": [], "deleted": [
-            {"track": 0, "start_ms": 100, "end_ms": 200}, {"track": 0, "start_ms": 205, "end_ms": 300},
-            {"track": 1, "start_ms": 0, "end_ms": 50}]}, 0), [(100, 300)])
-        cuts = {"points": [{"track": 0, "ms": 150}, {"track": 1, "ms": 150}],
-                "deleted": [{"track": 0, "start_ms": 100, "end_ms": 200}, {"track": 0, "start_ms": 900, "end_ms": 950}]}
-        self.assertEqual(cutting.prune(cuts, {0}, [(120, 400)]),
-                         {"points": [{"track": 1, "ms": 150}], "deleted": [{"track": 0, "start_ms": 900, "end_ms": 950}]})
+    def test_sessions_saved_with_scissor_cuts_keep_them(self):
+        sid = self.ad_session()
+        path = self.runtime / sid / "session.json"
+        record = json.loads(path.read_text())
+        record.pop("edit")
+        record.pop("renders")
+        record["cuts"] = {"points": [{"track": 0, "ms": 1500}, {"track": 0, "ms": 2000}],
+                          "deleted": [{"track": 0, "start_ms": 1500, "end_ms": 2000}]}
+        path.write_text(json.dumps(record))
+        info = self.client.get(f"/session/{sid}").get_json()
+        self.assertNotIn("cuts", info)
+        main = [(s["at"], s["at"] + edits.length(s), s["fade_in"], s["fade_out"]) for s in edits.pieces(info["edit"], 0)]
+        self.assertEqual(main, [(1000 * S, 1500 * S, False, True), (2000 * S, 2800 * S, True, False),
+                                (5000 * S, 7500 * S, False, False)])
+        self.assertNotIn("cuts", json.loads(path.read_text()))
 
 
-class DubbingCutTests(Base):
+class DubbingEditTests(Base):
     def server_run(self):
         run_id = os.urandom(16).hex()
         folder = self.v2_runtime / run_id
@@ -186,40 +245,99 @@ class DubbingCutTests(Base):
                                                      "fps": 25, "rows": 5, "status": "done", "episodes": ["1"]}))
         return run_id
 
-    def test_export_tracks_carry_the_cuts_and_line_changes_drop_them(self):
+    def imported(self):
         response = self.client.post("/sessions", data={"source": "v2", "run": self.server_run(), "episode": "1"},
                                     content_type="multipart/form-data")
         sid = response.get_json()["session_id"]
         record = self.wait(sid)
         self.assertEqual(record["status"], "dubbed", record.get("error"))
-        self.client.post(f"/session/{sid}/video", data={"video": (io.BytesIO(b"\0" * 64), "ep.mp4")},
-                         content_type="multipart/form-data")
-        first, second = sorted(record["audio"]["lines"], key=lambda l: l["start_ms"])[:2]
-        a = first["audio_start_ms"] + 100
-        b = min(first["audio_end_ms"], a + 300)
-        self.save_cuts(sid, {"points": [{"track": first["char_index"], "ms": a}],
-                             "deleted": [{"track": first["char_index"], "start_ms": a, "end_ms": b},
-                                         {"track": second["char_index"], "start_ms": second["audio_start_ms"],
-                                          "end_ms": second["audio_start_ms"] + 50}]})
+        return sid, record
+
+    def report(self, archive):
+        import csv
+        reader = csv.DictReader(io.StringIO(archive.read("processing_report.csv").decode("utf-8-sig")))
+        return {int(r["excel_row"]): r for r in reader}
+
+    def test_unedited_export_is_the_tracks_as_built(self):
+        sid, record = self.imported()
+        archive = zipfile.ZipFile(io.BytesIO(self.client.get(f"/session/{sid}/export").data))
+        for track in record["audio"]["tracks"]:
+            exported, _ = samples(archive.read(f"ep1_{track['character'].lower()}.wav"))
+            built, _ = samples(self.runtime / sid / "tracks" / f"{track['index']}.wav")
+            self.assertEqual(exported, built, track["character"])
+        timeline = archive.read("ep1_timeline.csv").decode("utf-8-sig")
+        lines = {l["row"]: l for l in record["audio"]["lines"]}
+        from v2.exporter import format_timestamp
+        for row, line in lines.items():
+            self.assertIn(format_timestamp(line["audio_start_ms"]), timeline)
+        changes = archive.read("qc_changes.csv").decode("utf-8-sig")
+        self.assertNotIn("reviewer", changes)                 # only AD Tool V2's own rewrites are listed
+        self.assertEqual(self.report(archive)[2]["note"], "")
+
+    def test_export_follows_cut_moved_and_deleted_lines(self):
+        from openpyxl import load_workbook
+        sid, record = self.imported()
+        lines = {l["row"]: l for l in record["audio"]["lines"]}
+        edit = self.edit(sid)
+        # Row 2 (KUHU): moved 2 s later. Row 5 (KUHU): deleted. Row 3 (AMRITA): its middle cut out.
+        key, (piece2,) = edits.line_pieces(edit, 2)
+        edit = edits.move(edit, key, piece2["id"], piece2["at"] + 2 * RATE)
+        edit = edits.delete_line(edit, 5)
+        key3, (piece3,) = edits.line_pieces(edit, 3)
+        a = piece3["at"] + 200 * S
+        b = a + 300 * S
+        edit = edits.delete(edits.split(edits.split(edit, key3, a), key3, b), key3, a + 10)
+        self.assertEqual(self.save(sid, edit).status_code, 200)
 
         archive = zipfile.ZipFile(io.BytesIO(self.client.get(f"/session/{sid}/export").data))
-        tracks = [n for n in archive.namelist() if n.endswith(f"_{first['character'].lower()}.wav")
-                  and "lines/" not in n]
-        self.assertEqual(len(tracks), 1, archive.namelist())
-        track_name = tracks[0]
-        data, rate = samples(archive.read(track_name))
-        self.assertEqual(loud(data, rate, a + 10, b - 10), 0)
-        original, _ = samples(self.runtime / sid / "tracks" / f"{first['char_index']}.wav")
-        self.assertGreater(loud(original, rate, a + 10, b - 10), 0)     # the track on disk is untouched
+        amrita, rate = samples(archive.read("ep1_amrita.wav"))
+        self.assertEqual(loud(amrita, rate, a // S, b // S), 0)
+        original, _ = samples(self.runtime / sid / "tracks" / "1.wav")
+        self.assertGreater(loud(original, rate, a // S, b // S), 0)       # the track on disk is untouched
+        kuhu, _ = samples(archive.read("ep1_kuhu.wav"))
+        kuhu_built, _ = samples(self.runtime / sid / "tracks" / "0.wav")
+        start2 = piece2["at"]
+        self.assertEqual(list(kuhu[start2 + 2 * RATE:start2 + 2 * RATE + edits.length(piece2)]),
+                         list(kuhu_built[piece2["start"]:piece2["end"]]))
 
-        # Re-timing the first line drops the cuts on its audio, and keeps the second line's.
-        response = self.client.post(f"/session/{sid}/lines/{first['row']}/speed", json={"speed": 1.1})
+        report = self.report(archive)
+        from v2.exporter import format_tcr
+        self.assertEqual(report[5]["status"], "DELETED")
+        self.assertEqual((report[5]["adjusted_start_TCR"], report[5]["pass2_audio_duration_ms"]), ("", "0"))
+        self.assertEqual(report[2]["start_TCR"], format_tcr(12880 + 2000, 25))       # 00:00:12:22, moved 2 s
+        self.assertEqual(report[2]["adjusted_start_TCR"], format_tcr(lines[2]["audio_start_ms"] + 2000, 25))
+        self.assertIn("moved +2.00 s", report[2]["note"])
+        self.assertIn("audio cut", report[3]["note"])
+        self.assertEqual(int(report[3]["pass2_audio_duration_ms"]),
+                         (piece3["end"] - piece3["start"] - 300 * S) // S)
+        timeline = archive.read("ep1_timeline.csv").decode("utf-8-sig")
+        self.assertNotIn(ONE_EPISODE[3][6], timeline)                            # the deleted line
+
+        sheet = load_workbook(io.BytesIO(archive.read("Show_ep1_qc.xlsx"))).active
+        self.assertEqual(sheet.cell(row=2, column=3).value, format_tcr(12880 + 2000, 25))   # TCR IN moved
+        self.assertEqual(sheet.cell(row=2, column=4).value, format_tcr(14360 + 2000, 25))   # TCR OUT moved
+        self.assertIn("was TCR IN 00:00:12:22", sheet.cell(row=2, column=7).comment.text)
+        self.assertIn("Deleted", sheet.cell(row=5, column=7).comment.text)
+        self.assertIn("cut", sheet.cell(row=3, column=7).comment.text)
+        changes = archive.read("qc_changes.csv").decode("utf-8-sig")
+        self.assertIn("moved", changes)
+        self.assertIn("deleted", changes)
+
+    def test_re_dubbing_keeps_other_lines_edits(self):
+        sid, record = self.imported()
+        edit = self.edit(sid)
+        key, (piece2,) = edits.line_pieces(edit, 2)
+        edit = edits.move(edit, key, piece2["id"], piece2["at"] + RATE)
+        edit = edits.delete_line(edit, 5)
+        self.assertEqual(self.save(sid, edit).status_code, 200)
+        response = self.client.post(f"/session/{sid}/lines/4", json={"text": "Much shorter."})
         self.assertEqual(response.status_code, 200, response.get_json())
-        cuts = response.get_json()["cuts"]
-        self.assertFalse(any(d["start_ms"] == a for d in cuts["deleted"]))      # the changed line's cut is gone
-        self.assertEqual(cuts["points"], [])
-        if second["char_index"] not in response.get_json()["changed_tracks"]:
-            self.assertEqual([d["track"] for d in cuts["deleted"]], [second["char_index"]])   # others stay
+        after = response.get_json()["edit"]
+        self.assertNotEqual(after["base"], edit["base"])
+        _key, (moved,) = edits.line_pieces(after, 2)
+        self.assertEqual(moved["at"], piece2["at"] + RATE)
+        self.assertEqual(edits.line_pieces(after, 5)[1], [])                # still deleted
+        self.assertEqual(len(edits.line_pieces(after, 4)[1]), 1)             # the new take
 
 
 class StemTests(Base):

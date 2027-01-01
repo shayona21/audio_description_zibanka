@@ -1,6 +1,7 @@
 import { MultitrackPlayer } from './player.js';
 import { findOverlaps, dbToPeak, DEFAULT_STEM_DB } from './overlaps.js';
 import { LaneView, MIN_SPAN, MAX_SPAN } from './lanes.js';
+import * as Edit from './edit_model.js';
 import { ScriptPanel, renderDialogue } from './script.js';
 
 const $ = id => document.getElementById(id);
@@ -20,7 +21,8 @@ const colourFor = i => CAST_COLOURS[i % CAST_COLOURS.length];
 
 // How the reviewer likes the review laid out, kept in this browser between visits.
 const VIEW_KEY = 'qc-view';
-const VIEW_DEFAULTS = { videoRatio: 0.4, span: MAX_SPAN, laneHeight: 96, stemDb: DEFAULT_STEM_DB };
+const VIEW_DEFAULTS = { videoRatio: 0.4, stageHeight: null, span: MAX_SPAN, laneHeight: 96, stemDb: DEFAULT_STEM_DB,
+                        follow: true };
 function loadView() {
     try { return { ...VIEW_DEFAULTS, ...JSON.parse(localStorage.getItem(VIEW_KEY) || '{}') }; }
     catch (_) { return { ...VIEW_DEFAULTS }; }
@@ -44,9 +46,12 @@ const state = {
     recent: { open: false, status: 'idle', list: [] },    // recent output on this server
     // The original episode's vocal stem (optional): a file to upload, or a file in Google Drive.
     stem: { file: null, drive: null, status: 'empty', error: '' },
-    cuts: { points: [], deleted: [] },                    // the scissor tool's splits and deleted pieces
-    history: { undo: [], redo: [] },
-    scissor: false,
+    // The edit (edit_model.js): every track's pieces, cut, moved and re-timed; the loudness adjustment.
+    edit: null,
+    renders: {},                                          // render id -> { track, base_start, base_end, speed, frames, url }
+    history: { undo: [], redo: [] },                      // earlier edits, for Undo and Redo
+    tool: 'none',                                         // 'none' (scrub), 'move' or 'scissor'
+    derived: { lines: [], placements: {}, key: '' },      // the lines as the edit plays them
     // Where tracks play over the original dialogue: found once the vocal stem is in.
     overlaps: { regions: [], byRow: new Map(), key: '' },
     stemPeaks: null,
@@ -1112,6 +1117,10 @@ function renderFacts(session) {
     const s = session.summary;
     const audio = session.audio;
     const edited = audio.lines.filter(l => l.edited).length;
+    // As the edit plays them: a line cut, moved or re-timed may now fit, or no longer.
+    const derived = state.derived.lines.length === audio.lines.length ? state.derived.lines : audio.lines;
+    const overrun = derived.filter(l => l.overrun_ms && !l.deleted).length;
+    const deleted = derived.filter(l => l.deleted).length;
     const fact = (value, label, cls = '') => el('li', { className: cls }, el('b', {}, String(value)), ` ${label}`);
     if (session.source === 'audio') {
         const silent = audio.lines.filter(l => l.silent).length;
@@ -1119,7 +1128,8 @@ function renderFacts(session) {
             fact(audio.tracks.length, audio.tracks.length === 1 ? 'track' : 'tracks'),
             fact(clockText(audio.duration_ms), 'long'),
             ...(audio.lines.length ? [fact(audio.lines.length, audio.lines.length === 1 ? 'line' : 'lines'), fact(s.fps, 'fps')] : []),
-            ...(audio.overrun_lines ? [fact(audio.overrun_lines, 'past TCR OUT', 'fact-warn')] : []),
+            ...(overrun ? [fact(overrun, 'past TCR OUT', 'fact-warn')] : []),
+            ...(deleted ? [fact(deleted, deleted === 1 ? 'line deleted' : 'lines deleted', 'fact-edit')] : []),
             ...(silent ? [fact(silent, silent === 1 ? 'line with no audio' : 'lines with no audio', 'fact-warn')] : []),
             ...overlapFacts(fact));
         return;
@@ -1128,7 +1138,8 @@ function renderFacts(session) {
         fact(s.lines, s.lines === 1 ? 'line' : 'lines'),
         fact(s.characters.length, s.characters.length === 1 ? 'character' : 'characters'),
         fact(s.fps, 'fps'),
-        ...(audio.overrun_lines ? [fact(audio.overrun_lines, 'past TCR OUT', 'fact-warn')] : []),
+        ...(overrun ? [fact(overrun, 'past TCR OUT', 'fact-warn')] : []),
+        ...(deleted ? [fact(deleted, deleted === 1 ? 'line deleted' : 'lines deleted', 'fact-edit')] : []),
         ...(edited ? [fact(edited, edited === 1 ? 'line edited' : 'lines edited', 'fact-edit')] : []),
         ...overlapFacts(fact));
 }
@@ -1143,7 +1154,15 @@ function overlapFacts(fact) {
 }
 
 async function openReview(session) {
+    if (!session.edit) {
+        // Made before the edit existed (or answered by an upload): the full record carries it.
+        const response = await fetch(`session/${session.session_id}`, { cache: 'no-store' });
+        if (response.ok) session = await response.json();
+    }
     state.session = session;
+    state.edit = session.edit;
+    state.renders = session.renders || {};
+    state.derived = deriveLines();
     const s = session.summary;
     const audio = session.audio;
     try { sessionStorage.setItem('qc-session', session.session_id); } catch (_) { /* optional */ }
@@ -1156,15 +1175,15 @@ async function openReview(session) {
                    ...(uploaded ? [`${session.zip.name} (${session.zip.size_text})`] : []),
                    `${session.video.name} (${session.video.size})`];
     $('file-meta').replaceChildren(...files.flatMap((text, i) => i ? [el('br'), text] : [text]));
-    // AD tracks are for listening: no line editing, line speed or export.
+    // AD tracks are edited (cut, moved, re-timed, normalized) and downloaded, not exported.
     $('export-btn').hidden = uploaded;
-    $('line-speed-box').hidden = uploaded;
     $('download-audio').href = `session/${session.session_id}/audio.wav`;
-    state.cuts = session.cuts || { points: [], deleted: [] };
     state.history = { undo: [], redo: [] };
     updateUndoButtons();
-    setScissor(false);
+    setTool('none');
     $('lane-height').value = String(state.view.laneHeight);
+    setFollowButton(state.view.follow);
+    showGain();
     state.stemPeaks = null;
     state.overlaps = { regions: [], byRow: new Map(), key: '' };
     $('stem-level').value = String(state.view.stemDb);
@@ -1195,8 +1214,9 @@ async function openReview(session) {
         const playerIndex = i => (i < audio.tracks.length ? i : player.tracks.findIndex(t => t.stem));
         const withTrack = (i, fn) => { const k = playerIndex(i); if (k >= 0 && player.tracks[k]) fn(k); };
         state.lanes = new LaneView($('lanes'), {
-            tracks: audio.tracks, lines: audio.lines, peaks, colours: colourFor,
-            duration: audio.duration_ms / 1000, cuts: state.cuts,
+            tracks: audio.tracks, lines: state.derived.lines, peaks, colours: colourFor,
+            duration: Math.max(audio.duration_ms / 1000, Edit.timelineEnd(state.edit) / state.edit.rate),
+            edit: state.edit, renders: state.renders, limit: session.edit_limit,
             stem: session.stem ? { ...session.stem, playable: false } : null,
             span: state.view.span, laneHeight: state.view.laneHeight,
             handlers: {
@@ -1204,20 +1224,25 @@ async function openReview(session) {
                 mute: i => withTrack(i, k => player.setMuted(k, !player.tracks[k].muted)),
                 solo: i => withTrack(i, k => player.setSolo(k, !player.tracks[k].solo)),
                 volume: (i, v) => withTrack(i, k => player.setVolume(k, v)),
-                cuts: (next, label) => setCuts(next, { label }),
+                edit: (op, label) => applyOp(op, label),
+                select: () => updateSpeedControl(),
+                chooseTool: tool => setTool(tool),
+                speed: () => { updateSpeedControl(); $('speed-input').focus(); $('speed-input').select(); },
                 playRange: (a, b) => player.playRange(Math.max(0, a - 0.15), b + 0.15),
                 removeStem: () => removeStem(),
                 message: text => toast(text),
                 view: ({ span }) => { saveView({ span }); syncZoom(); },
+                laneHeight: height => { saveView({ laneHeight: height }); $('lane-height').value = String(height); },
             },
         });
+        state.lanes.setAutoFollow(state.view.follow);
         syncZoom();
         state.panel = new ScriptPanel($('panel-script'), {
-            lines: audio.lines, colours: colourFor, readOnly: uploaded,
+            lines: state.derived.lines, colours: colourFor, readOnly: uploaded,
             emptyText: 'No script was added, so there are no lines to show. The lanes below show the audio.',
             handlers: {
-                seek: line => player.seek(Math.max(0, line.audio_start_ms / 1000 - 0.2)),
-                playLine: line => player.playRange(Math.max(0, line.audio_start_ms / 1000 - PREROLL), line.audio_end_ms / 1000 + POSTROLL),
+                seek: line => player.seek(Math.max(0, playedLine(line).audio_start_ms / 1000 - 0.2)),
+                playLine: line => playLine(line),
                 select: row => { if (state.lanes) state.lanes.setSelected(row); updateSpeedControl(); },
                 regenerate: (row, text) => regenerateLine(row, text),
             },
@@ -1227,10 +1252,13 @@ async function openReview(session) {
             $('loading-text').textContent = fraction < 1 ? `Loading audio ${Math.round(fraction * 100)}%` : 'Decoding audio…';
         });
         if (state.player !== player) return;
+        await loadRenders(Object.keys(state.renders));
+        if (state.player !== player) return;
+        player.setEdit(state.edit);
         $('loading-overlay').hidden = true;
         setTransportEnabled(true);
-        player.setDeleted(deletedRanges());
         state.lanes.setBuffers(player.tracks.map(t => t.buffer));
+        updateSpeedControl();
         bindPlayer(player);
         updateMix();
         if (session.stem) handleStem(session.stem);
@@ -1332,13 +1360,15 @@ async function postLine(url, payload) {
 
 async function regenerateLine(row, text) {
     const session = state.session;
+    await flushEdit();              // the server merges the new take into the edit as saved
     const body = await postLine(`session/${session.session_id}/lines/${row}`, { text });
     if (state.session === session) await applyLineChange(body, row, 'regenerated');
 }
 
 /**
- * After a line changed on the server (new take or new speed): swap only the rebuilt tracks into
- * the running player, redraw lanes and script, say what else moved, and play the line.
+ * After a line was re-dubbed on the server: swap only the rebuilt tracks into the running player,
+ * take the server's edit (it kept every other change, and the line's moved place), redraw lanes and
+ * script, say what else moved, and play the line.
  */
 async function applyLineChange(body, row, verb) {
     const player = state.player;
@@ -1349,23 +1379,23 @@ async function applyLineChange(body, row, verb) {
     const peaks = await (await fetch(`${body.peaks_url}?v=${stamp}`, { cache: 'no-store' })).json();
     const stem = state.session.stem;
     state.session = Object.assign(body, { stem });
-    state.lanes.update({ lines: body.audio.lines, peaks, duration: player.duration });
-    state.lanes.setBuffers(player.tracks.map(t => t.buffer));
-    // Cuts on the changed audio were dropped by the server: start the undo history from here.
-    state.cuts = body.cuts;
+    state.renders = body.renders || {};
+    await loadRenders(Object.keys(state.renders));
+    // The tracks changed under the edit: the undo history starts again from here.
     state.history = { undo: [], redo: [] };
     updateUndoButtons();
-    state.lanes.setCuts(state.cuts);
-    player.setDeleted(deletedRanges());
-    state.panel.setLines(body.audio.lines);
-    state.overlaps.key = '';          // the panel was redrawn without badges
-    refreshOverlaps();
-    renderFacts(body);
+    state.lanes.update({ lines: state.derived.lines, peaks, duration: player.duration });
+    adoptEdit(body.edit, state.renders, body.edit_limit);
+    state.lanes.setBuffers(player.tracks.map(t => t.buffer));
     renderNotes(body);
     updateSpeedControl();
     $('tc-total').textContent = `/ ${timecode(player.duration, body.summary.fps)}`;
+    if (body.homeless && body.homeless.length) {
+        toast(`Row ${body.homeless.join(', ')} had no room left on its track, so its new audio was not placed. `
+              + 'Make room and re-dub it again.');
+    }
 
-    const line = body.audio.lines.find(l => l.row === row);
+    const line = playedLine(body.audio.lines.find(l => l.row === row));
     let message = `Row ${row} ${verb}.`;
     if (body.moved.length) {
         const who = [...new Set(body.moved.map(m => m.character))].join(', ');
@@ -1375,149 +1405,506 @@ async function applyLineChange(body, row, verb) {
     }
     if (line.overrun_ms) message += ` Still ${(line.overrun_ms / 1000).toFixed(1)} s past TCR OUT.`;
     else if (before && before.overrun_ms) message += ' It now fits before TCR OUT.';
-    toast(message);
-    player.playRange(Math.max(0, line.audio_start_ms / 1000 - PREROLL), line.audio_end_ms / 1000 + POSTROLL);
+    if (!(body.homeless && body.homeless.length)) toast(message);
+    playLine(line);
 }
 
-/* ================================================================ line speed */
+/* ================================================================ the edit: cut, move, speed, normalize */
 
 const HAS_FFMPEG = document.body.dataset.ffmpeg === 'yes';
-const SPEED_MIN = Number($('line-speed').min);
-const SPEED_MAX = Number($('line-speed').max);
-let speedTimer = 0;
+const SPEED_MIN = Number($('speed-input').min);
+const SPEED_MAX = Number($('speed-input').max);
+
+/** A line as the edit plays it (its derived copy), for playing, seeking and zooming to it. */
+function playedLine(line) {
+    if (!line) return line;
+    return state.derived.lines.find(l => l.row === line.row) || line;
+}
+
+function playLine(line) {
+    const played = playedLine(line);
+    const shift = played.shift_ms || 0;
+    const from = played.deleted ? played.start_ms + shift : played.audio_start_ms;
+    const to = played.deleted ? played.end_ms + shift : played.audio_end_ms;
+    state.player.playRange(Math.max(0, from / 1000 - PREROLL), to / 1000 + POSTROLL);
+}
+
+/**
+ * The lines as the edit plays them. A line the reviewer only moved keeps the numbers the server
+ * measured (overrun, delay), moved with it; a line that was cut or re-timed is measured from its
+ * pieces; a deleted line has no audio.
+ */
+function deriveLines() {
+    const session = state.session;
+    if (!session || !session.audio || !state.edit) return { lines: session?.audio?.lines || [], placements: {}, key: '' };
+    const placements = Edit.linePlacements(state.edit, state.renders);
+    const lines = session.audio.lines.map(line => {
+        const p = placements[String(line.row)];
+        if (!p || p.silent) return { ...line, shift_ms: 0, moved: false, deleted: false };
+        if (p.deleted) {
+            return { ...line, deleted: true, shift_ms: 0, moved: false, audio_start_ms: line.start_ms,
+                     audio_end_ms: line.start_ms, overrun_ms: 0, delay_ms: 0 };
+        }
+        const shift = p.shift_ms;
+        const slotStart = line.start_ms + shift, slotEnd = line.end_ms + shift;
+        const edited = p.cut || p.speed !== 1;
+        const start = edited ? Math.round(p.start_ms) : line.audio_start_ms + shift;
+        const end = edited ? Math.round(p.end_ms) : line.audio_end_ms + shift;
+        return {
+            ...line, deleted: false, shift_ms: shift, moved: shift !== 0, cut: p.cut, piece_speed: p.speed,
+            audio_start_ms: start, audio_end_ms: end,
+            overrun_ms: edited ? Math.max(0, end - slotEnd) : line.overrun_ms,
+            delay_ms: edited ? Math.max(0, start - slotStart) : line.delay_ms,
+            line_speed: (line.line_speed || 1) * p.speed,
+            speed_set: Boolean(line.speed_set) || p.speed !== 1,
+        };
+    });
+    const key = lines.map(l => `${l.row}:${l.audio_start_ms}:${l.audio_end_ms}:${l.shift_ms}:${l.deleted ? 1 : 0}:`
+        + `${l.line_speed}:${l.overrun_ms}:${l.delay_ms}:${l.cut ? 1 : 0}`).join('|');
+    return { lines, placements, key };
+}
+
+/** Decode the renders the page hasn't got yet (the player plays them, the lanes draw them). */
+async function loadRenders(ids) {
+    const player = state.player;
+    await Promise.all(ids.filter(id => !player.renders.has(id)).map(async id => {
+        const info = state.renders[id] || (state.session.renders || {})[id];
+        if (!info) return;
+        try {
+            const buffer = await player.loadRender(id, info.url);
+            if (state.lanes) state.lanes.setRender(id, buffer, Edit.peaksOf(buffer.getChannelData(0), buffer.sampleRate));
+        } catch (error) {
+            toast(error.message);
+        }
+    }));
+}
+
+/** Everything that follows from the edit: player, lanes, the script panel's lines and overlaps. */
+function showEdit() {
+    const before = state.derived.key;
+    state.derived = deriveLines();
+    if (state.player) state.player.setEdit(state.edit);
+    if (state.lanes) {
+        state.lanes.setEdit(state.edit, state.renders, state.derived.lines, state.session.edit_limit);
+        // A piece moved or slowed past the end of the episode makes the timeline longer.
+        if (state.player) {
+            state.lanes.setDuration(Math.max(state.lanes.duration, state.player.duration));
+            $('tc-total').textContent = `/ ${timecode(state.player.duration, state.session.summary.fps)}`;
+        }
+    }
+    if (state.panel && state.derived.key !== before) state.overlaps.key = '';   // the panel needs redrawing
+    refreshOverlaps();
+    showGain();
+    updateSpeedControl();
+}
+
+/** Make `next` the edit (an undoable step unless `record` is false) and save it shortly. */
+function setEdit(next, { record = true } = {}) {
+    const problem = Edit.problems(next, state.renders);
+    if (problem) { toast(`Not changed: ${problem}`); return false; }
+    if (record) {
+        state.history.undo.push(state.edit);
+        if (state.history.undo.length > 200) state.history.undo.shift();
+        state.history.redo = [];
+    }
+    state.edit = next;
+    updateUndoButtons();
+    showEdit();
+    saveEditSoon();
+    return true;
+}
+
+/** The server's edit (after a re-dub, or when a save found the page out of date). */
+function adoptEdit(edit, renders, limit) {
+    state.edit = edit;
+    state.renders = renders;
+    if (limit) state.session.edit_limit = limit;
+    state.session.edit = edit;
+    state.session.renders = renders;
+    showEdit();
+}
+
+/** What the lanes asked for: { op: 'split' | 'delete' | 'move' | 'join', ... }. */
+function applyOp(op, label) {
+    let next = state.edit;
+    if (op.op === 'split') next = Edit.split(next, op.key, op.id, op.at);
+    else if (op.op === 'delete') next = Edit.remove(next, op.key, op.ids);
+    else if (op.op === 'move') next = Edit.move(next, op.key, op.id, op.at);
+    else if (op.op === 'join') next = Edit.join(next, op.key, op.left, op.right);
+    if (next === state.edit) return;
+    if (setEdit(next) && label === 'Delete') toast('Piece deleted. Undo brings it back.');
+}
+
+function undoEdit() {
+    const previous = state.history.undo.pop();
+    if (!previous) return;
+    state.history.redo.push(state.edit);
+    setEdit(previous, { record: false });
+}
+
+function redoEdit() {
+    const next = state.history.redo.pop();
+    if (!next) return;
+    state.history.undo.push(state.edit);
+    setEdit(next, { record: false });
+}
+
+function updateUndoButtons() {
+    $('undo-btn').disabled = !state.history.undo.length;
+    $('redo-btn').disabled = !state.history.redo.length;
+}
+$('undo-btn').addEventListener('click', undoEdit);
+$('redo-btn').addEventListener('click', redoEdit);
+
+// The edit is saved with the session shortly after each change, and always before a re-dub, a
+// download or an export. One save at a time; a change made during a save is sent after it.
+let editTimer = 0;
+let editSaving = null;
+let editDirty = false;
+function saveEditSoon() {
+    editDirty = true;
+    clearTimeout(editTimer);
+    editTimer = setTimeout(saveEdit, 400);
+}
+function saveEdit() {
+    clearTimeout(editTimer);
+    editTimer = 0;
+    const session = state.session;
+    if (!session || !state.edit) return Promise.resolve();
+    if (editSaving) return editSaving.then(() => (editDirty ? saveEdit() : undefined));
+    editDirty = false;
+    const sent = state.edit;
+    editSaving = fetch(`session/${session.session_id}/edit`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(sent),
+    }).then(async response => {
+        const body = await response.json().catch(() => ({}));
+        if (state.session !== session) return;
+        if (response.status === 409 && body.stale) {
+            // A line was re-dubbed since this edit was made: the server's edit is the one to keep.
+            state.history = { undo: [], redo: [] };
+            updateUndoButtons();
+            state.renders = body.renders || {};
+            await loadRenders(Object.keys(state.renders));
+            adoptEdit(body.edit, state.renders);
+            toast(body.error);
+        } else if (!response.ok) {
+            toast(`Edit not saved: ${body.error || `the server answered HTTP ${response.status}`}`);
+        } else if (state.edit === sent) {
+            session.edit = body.edit;
+        }
+    }).catch(() => {
+        editDirty = true;               // try again with the next change, or before a download
+        toast('The edit could not be saved: the server is not responding.');
+    }).finally(() => { editSaving = null; });
+    return editSaving;
+}
+async function flushEdit() {
+    if (editTimer || editDirty) await saveEdit();
+    else if (editSaving) await editSaving;
+}
+
+/* ---------------- tools: move, scissor, delete, follow ---------------- */
+
+function setTool(tool) {
+    state.tool = tool;
+    $('move-btn').setAttribute('aria-pressed', String(tool === 'move'));
+    $('scissor-btn').setAttribute('aria-pressed', String(tool === 'scissor'));
+    if (state.lanes) state.lanes.setTool(tool);
+}
+$('move-btn').addEventListener('click', () => setTool(state.tool === 'move' ? 'none' : 'move'));
+$('scissor-btn').addEventListener('click', () => setTool(state.tool === 'scissor' ? 'none' : 'scissor'));
+
+function deleteSelected() {
+    const chosen = state.lanes && state.lanes.selectedPiece();
+    if (!chosen) { toast('Select a piece first: choose the Move tool and click a piece.'); return; }
+    applyOp({ op: 'delete', key: chosen.key, ids: [chosen.piece.id] }, 'Delete');
+}
+$('delete-btn').addEventListener('click', deleteSelected);
+
+function setFollowButton(on) {
+    $('follow-btn').setAttribute('aria-pressed', String(on));
+}
+$('follow-btn').addEventListener('click', () => {
+    const on = $('follow-btn').getAttribute('aria-pressed') !== 'true';
+    saveView({ follow: on });
+    setFollowButton(on);
+    if (state.lanes) state.lanes.setAutoFollow(on);
+});
+
+/* ---------------- speed: 0.5x to 2.0x for one piece ---------------- */
+
 let speedBusy = false;
 
 function selectedLine() {
     if (!state.panel || state.panel.selected == null || !state.session) return null;
-    return state.session.audio.lines.find(l => l.row === state.panel.selected) || null;
+    return state.derived.lines.find(l => l.row === state.panel.selected) || null;
 }
 
-/**
- * Suggested speed for a line: pass 2's fit, computed on the server from the take's spoken length
- * and the slot (TCR OUT - TCR IN), held between the limits; 1.00x when the line already fits. A
- * suggestion only: the reviewer decides with the slider. Shown in amber when even the limit does
- * not make the line fit.
- */
-function showSuggestion(line) {
-    const box = $('line-speed-suggested');
-    if (!line) { box.hidden = true; return; }
-    const speed = line.fit_speed;
-    const held = line.needed_speed > SPEED_MAX || line.needed_speed < SPEED_MIN;
-    box.hidden = false;
-    box.classList.toggle('is-over', held);
-    box.replaceChildren('Suggested speed: ', el('b', {}, `${speed.toFixed(2)}x`));
-    box.title = held
-        ? `Row ${line.row} would need ${line.needed_speed.toFixed(2)}x to fit between TCR IN and TCR OUT; ${speed.toFixed(2)}x is the limit.`
-        : `Row ${line.row} fits between TCR IN and TCR OUT at ${speed.toFixed(2)}x. This is a suggestion only.`;
-}
-
-/** Point the slider at the selected line (or disable it when none is selected). */
-function updateSpeedControl() {
+/** The piece the Speed tool works on: the selected piece, else the selected line when it is one piece. */
+function speedTarget() {
+    const chosen = state.lanes && state.lanes.selectedPiece();
+    if (chosen) return chosen;
     const line = selectedLine();
-    showSuggestion(line);
-    const box = $('line-speed-box');
-    const slider = $('line-speed');
-    box.classList.toggle('is-active', Boolean(line));
-    slider.disabled = !line || !HAS_FFMPEG || speedBusy;
-    if (!line) {
-        slider.value = '1.00';
-        $('line-speed-label').textContent = 'Line speed';
-        $('line-speed-value').textContent = 'Select a line';
-        box.title = 'Select a line in the script to change its speed';
+    if (!line || !state.edit) return null;
+    const key = String(line.char_index);
+    const pieces = (state.edit.tracks[key] || []).filter(p => p.row === line.row);
+    return pieces.length === 1 ? { key, piece: pieces[0] } : null;
+}
+
+/** Point the speed field at the target piece, with the speed that fits its line's slot as a hint. */
+function updateSpeedControl() {
+    const target = speedTarget();
+    const input = $('speed-input');
+    const box = $('speed-box');
+    const hint = $('speed-hint');
+    const ready = Boolean(target) && HAS_FFMPEG && !speedBusy;
+    box.classList.toggle('is-active', Boolean(target));
+    input.disabled = !ready;
+    $('speed-apply').disabled = !ready;
+    hint.hidden = true;
+    if (!target) {
+        input.value = '1.00';
         return;
     }
-    slider.value = String(line.line_speed);
-    $('line-speed-label').textContent = `Row ${line.row} speed`;
-    $('line-speed-value').textContent = `${Number(slider.value).toFixed(2)}x`;
-    box.title = HAS_FFMPEG ? `Change the speed of row ${line.row} (${line.character}); its start stays where it is`
-        : 'Line speed needs FFmpeg installed on the server';
-    if (!HAS_FFMPEG) $('line-speed-value').textContent = 'Needs FFmpeg';
+    const speed = Edit.speedOf(target.piece, state.renders);
+    if (document.activeElement !== input) input.value = speed.toFixed(2);
+    const line = target.piece.row != null ? state.derived.lines.find(l => l.row === target.piece.row) : null;
+    if (line && line.overrun_ms && !line.deleted) {
+        // How fast this piece must play for the line to end by its TCR OUT.
+        const [a, b] = Edit.baseRange(target.piece, state.renders);
+        const rate = state.edit.rate;
+        const room = (line.end_ms + (line.shift_ms || 0)) - (target.piece.at * 1000 / rate)
+            - (line.audio_end_ms - Edit.endOf(target.piece) * 1000 / rate);
+        const needed = room > 0 ? (b - a) * 1000 / rate / room : Infinity;
+        hint.hidden = false;
+        hint.classList.toggle('is-over', needed > SPEED_MAX);
+        hint.textContent = needed > SPEED_MAX ? `Needs over ${SPEED_MAX.toFixed(1)}x to fit its slot`
+            : `Fits its slot at ${Math.max(needed, SPEED_MIN).toFixed(2)}x`;
+        hint.title = `Row ${line.row} runs ${(line.overrun_ms / 1000).toFixed(2)} s past TCR OUT. A suggestion only.`;
+    }
 }
 
-$('line-speed').addEventListener('input', () => {
-    $('line-speed-value').textContent = `${Number($('line-speed').value).toFixed(2)}x`;
-});
-// Apply when the slider is released (or after arrow keys settle), not on every step.
-$('line-speed').addEventListener('change', () => {
-    clearTimeout(speedTimer);
-    speedTimer = setTimeout(applyLineSpeed, 350);
-});
-
-async function applyLineSpeed() {
-    const line = selectedLine();
-    const value = Number(Number($('line-speed').value).toFixed(2));
-    if (!line || speedBusy || value === line.line_speed) return;
+async function applySpeed() {
+    const target = speedTarget();
+    if (!target || speedBusy) return;
+    const input = $('speed-input');
+    const value = Number(input.value);
+    if (!Number.isFinite(value) || value < SPEED_MIN || value > SPEED_MAX) {
+        toast(`Type a speed from ${SPEED_MIN.toFixed(1)}x to ${SPEED_MAX.toFixed(1)}x.`);
+        updateSpeedControl();
+        return;
+    }
+    const speed = Math.round(value * 1000) / 1000;
+    const { key, piece } = target;
+    const keepSelected = Boolean(state.lanes && state.lanes.selectedPiece());
+    const limit = state.session.edit_limit;
+    if (speed === Edit.speedOf(piece, state.renders)) return;
+    if (speed === 1) {                              // back to the audio as built
+        const result = Edit.useTrack(state.edit, key, piece.id, state.renders, limit);
+        if (result.error) toast(`Speed not changed: ${result.error}`);
+        else if (setEdit(result.edit)) { selectReplacement(key, result.edit, piece, keepSelected); toast('Back to 1.00x.'); }
+        return;
+    }
     const session = state.session;
+    const [start, end] = Edit.baseRange(piece, state.renders);
     speedBusy = true;
-    $('line-speed-box').classList.add('is-busy');
-    $('line-speed').disabled = true;
-    $('line-speed-value').textContent = 'Applying…';
+    $('speed-box').classList.add('is-busy');
+    updateSpeedControl();
     try {
-        const body = await postLine(`session/${session.session_id}/lines/${line.row}/speed`, { speed: value });
+        await flushEdit();
+        const body = await postJson(`session/${session.session_id}/renders`,
+                                    { track: Number(key), start, end, speed, row: piece.row });
         if (state.session !== session) return;
-        speedBusy = false;
-        await applyLineChange(body, line.row, value === line.fit_speed
-            ? `is back to its fitted speed (${value.toFixed(2)}x)` : `set to ${value.toFixed(2)}x`);
+        state.renders = { ...state.renders, [body.id]: body.render };
+        await loadRenders([body.id]);
+        const current = Edit.findPiece(state.edit, key, piece.id);
+        if (!current) { toast('The piece changed while its speed was being made. Try again.'); return; }
+        const result = Edit.useRender(state.edit, key, piece.id, body.id, body.render.frames, limit);
+        if (result.error) {
+            toast(`Speed not changed: ${result.error} Move the next piece or choose a faster speed.`);
+            return;
+        }
+        if (setEdit(result.edit)) {
+            selectReplacement(key, result.edit, piece, keepSelected);
+            toast(`Now ${speed.toFixed(2)}x.`);
+        }
     } catch (error) {
-        toast(`Line speed not changed: ${error.message}`);
+        toast(`Speed not changed: ${error.message}`);
     } finally {
         speedBusy = false;
-        $('line-speed-box').classList.remove('is-busy');
+        $('speed-box').classList.remove('is-busy');
         updateSpeedControl();
     }
 }
 
-/* ================================================================ layout: resizable video */
+/** Keep the new piece selected after its speed changed (it has a new id). */
+function selectReplacement(key, edit, old, keep) {
+    if (!state.lanes || !keep) return;
+    const piece = (edit.tracks[key] || []).find(p => p.at === old.at && p.row === old.row);
+    if (piece) state.lanes.select({ key, id: piece.id }, { notify: false });
+    updateSpeedControl();
+}
 
-// The video is a fraction of the window's width (4/10 to start) and as tall as a 16:9 frame of
-// that width; the script panel takes the rest of the row. Drag the handle to change it.
+$('speed-apply').addEventListener('click', applySpeed);
+$('speed-input').addEventListener('change', applySpeed);        // typed and left the field, or Enter
+$('speed-input').addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); applySpeed(); } });
+
+/* ---------------- normalize: match the dub's loudness to the video ---------------- */
+
+function showGain() {
+    const db = state.edit ? state.edit.gain_db : 0;
+    const out = $('gain-value');
+    out.textContent = db ? `${db > 0 ? '+' : '−'}${Math.abs(db).toFixed(1)} dB` : '0 dB';
+    out.classList.toggle('is-set', Boolean(db));
+}
+
+let normalizing = false;
+async function normalize() {
+    const session = state.session;
+    if (!session || normalizing) return;
+    normalizing = true;
+    const button = $('normalize-btn');
+    button.disabled = true;
+    button.classList.add('is-busy');
+    $('gain-value').textContent = 'Measuring…';
+    try {
+        await flushEdit();
+        let body = await postJson(`session/${session.session_id}/normalize`, {});
+        let result = body.loudness;
+        while (result && result.status === 'measuring') {
+            $('gain-value').textContent = result.phase ? `${result.phase}…` : 'Measuring…';
+            await new Promise(resolve => setTimeout(resolve, 700));
+            if (state.session !== session) return;
+            const response = await fetch(`session/${session.session_id}/normalize`, { cache: 'no-store' });
+            body = await response.json();
+            result = body.loudness;
+        }
+        if (!result || result.status !== 'done') throw new Error((result && result.error) || 'Measuring the loudness failed.');
+        const what = result.reference === 'stem' ? 'the original vocal stem' : "the video's sound";
+        const next = { ...state.edit, gain_db: result.gain_db };
+        if (result.gain_db === state.edit.gain_db) {
+            toast(`Already matched to ${what} (${result.gain_db.toFixed(1)} dB).`);
+        } else if (setEdit(next)) {
+            toast(`Tracks ${result.gain_db < 0 ? 'lowered' : 'raised'} by ${Math.abs(result.gain_db).toFixed(1)} dB to match ${what}`
+                  + `${result.held_back ? ' (held back so the loudest moment stays under −1 dB)' : ''}. Undo takes it back.`);
+        }
+    } catch (error) {
+        toast(`Not normalized: ${error.message}`);
+    } finally {
+        normalizing = false;
+        button.disabled = false;
+        button.classList.remove('is-busy');
+        showGain();
+    }
+}
+$('normalize-btn').addEventListener('click', normalize);
+
+/* ---------------- toolbar tooltips: the tool's name and what it does ---------------- */
+
+(() => {
+    const tip = el('div', { className: 'tool-tip', role: 'tooltip' });
+    tip.hidden = true;
+    document.body.append(tip);
+    let timer = 0;
+    const show = target => {
+        tip.replaceChildren(el('b', {}, target.dataset.tipTitle), el('span', {}, target.dataset.tip));
+        tip.hidden = false;
+        const box = target.getBoundingClientRect();
+        const width = tip.offsetWidth;
+        tip.style.left = `${Math.max(8, Math.min(window.innerWidth - width - 8, box.left + box.width / 2 - width / 2))}px`;
+        const below = box.bottom + 8;
+        tip.style.top = `${below + tip.offsetHeight > window.innerHeight - 8 ? box.top - tip.offsetHeight - 8 : below}px`;
+    };
+    const hide = () => { clearTimeout(timer); tip.hidden = true; };
+    document.querySelectorAll('[data-tip]').forEach(target => {
+        target.addEventListener('pointerenter', () => { clearTimeout(timer); timer = setTimeout(() => show(target), 300); });
+        target.addEventListener('pointerleave', hide);
+        target.addEventListener('focus', () => show(target));
+        target.addEventListener('blur', hide);
+        target.addEventListener('click', hide);
+    });
+})();
+
+/* ================================================================ layout: resizable video, script and lanes */
+
+// Three handles: between the video and the script panel (the video's share of the width), under
+// them (how tall that row is; the lanes get the rest) and on each lane (every lane's height). Each
+// is remembered in this browser; double-click a handle for its default.
 const workspace = document.querySelector('.workspace');
-const MIN_SIDE = 320;
+const MIN_SIDE = 280;
+const MIN_RATIO = 0.15, MAX_RATIO = 0.8;
+const MIN_STAGE = 160;
+const MIN_LANES = 150;            // the lanes area never gets smaller than this
+
+/** The row's default height: a 16:9 picture of the video's width, at most 62% of the window. */
+function defaultStageHeight(width) {
+    return Math.round(Math.max(180, Math.min(width * 9 / 16, window.innerHeight * 0.62)));
+}
+
 function applyStageSize() {
     const total = workspace.clientWidth;
     if (!total) return;
-    const ratio = Math.min(0.7, Math.max(0.2, state.view.videoRatio));
+    const ratio = Math.min(MAX_RATIO, Math.max(MIN_RATIO, state.view.videoRatio));
     const width = Math.round(Math.max(240, Math.min(ratio * window.innerWidth, total - 14 - MIN_SIDE)));
-    const height = Math.round(Math.max(180, Math.min(width * 9 / 16, window.innerHeight * 0.62)));
+    const maxStage = Math.max(MIN_STAGE, window.innerHeight - 330 - MIN_LANES);
+    const height = Math.round(Math.min(maxStage, Math.max(MIN_STAGE, state.view.stageHeight || defaultStageHeight(width))));
     workspace.style.setProperty('--video-w', `${width}px`);
     workspace.style.setProperty('--stage-h', `${height}px`);
     $('stage-resize').setAttribute('aria-valuenow', String(Math.round(ratio * 100)));
+    $('rows-resize').setAttribute('aria-valuenow', String(height));
 }
 window.addEventListener('resize', applyStageSize);
-(() => {
-    const handle = $('stage-resize');
+
+/** A drag handle: `move(event)` while dragging, `done()` when released. */
+function dragHandle(handle, cls, move, done) {
     let dragging = false;
     handle.addEventListener('pointerdown', event => {
         if (event.button !== 0) return;
+        event.preventDefault();
         dragging = true;
         handle.setPointerCapture(event.pointerId);
         handle.classList.add('is-dragging');
-        document.body.classList.add('is-resizing');
+        document.body.classList.add(cls);
     });
-    handle.addEventListener('pointermove', event => {
-        if (!dragging) return;
-        const left = workspace.getBoundingClientRect().left;
-        state.view.videoRatio = Math.min(0.7, Math.max(0.2, (event.clientX - left) / window.innerWidth));
-        applyStageSize();
-    });
+    handle.addEventListener('pointermove', event => { if (dragging) move(event); });
     const end = () => {
         if (!dragging) return;
         dragging = false;
         handle.classList.remove('is-dragging');
-        document.body.classList.remove('is-resizing');
-        saveView({ videoRatio: state.view.videoRatio });
+        document.body.classList.remove(cls);
+        done();
     };
     handle.addEventListener('pointerup', end);
     handle.addEventListener('pointercancel', end);
-    handle.addEventListener('dblclick', () => { saveView({ videoRatio: VIEW_DEFAULTS.videoRatio }); applyStageSize(); });
-    handle.addEventListener('keydown', event => {
-        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-        event.preventDefault();
-        event.stopPropagation();
-        saveView({ videoRatio: Math.min(0.7, Math.max(0.2, state.view.videoRatio + (event.key === 'ArrowLeft' ? -0.02 : 0.02))) });
-        applyStageSize();
-    });
-})();
+}
+
+dragHandle($('stage-resize'), 'is-resizing', event => {
+    const left = workspace.getBoundingClientRect().left;
+    state.view.videoRatio = Math.min(MAX_RATIO, Math.max(MIN_RATIO, (event.clientX - left) / window.innerWidth));
+    applyStageSize();
+}, () => saveView({ videoRatio: state.view.videoRatio }));
+$('stage-resize').addEventListener('dblclick', () => { saveView({ videoRatio: VIEW_DEFAULTS.videoRatio }); applyStageSize(); });
+$('stage-resize').addEventListener('keydown', event => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+    event.preventDefault();
+    event.stopPropagation();
+    saveView({ videoRatio: Math.min(MAX_RATIO, Math.max(MIN_RATIO, state.view.videoRatio + (event.key === 'ArrowLeft' ? -0.02 : 0.02))) });
+    applyStageSize();
+});
+
+dragHandle($('rows-resize'), 'is-resizing-rows', event => {
+    state.view.stageHeight = Math.max(MIN_STAGE, event.clientY - workspace.getBoundingClientRect().top - 6);
+    applyStageSize();
+}, () => saveView({ stageHeight: state.view.stageHeight }));
+$('rows-resize').addEventListener('dblclick', () => { saveView({ stageHeight: null }); applyStageSize(); });
+$('rows-resize').addEventListener('keydown', event => {
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    event.preventDefault();
+    event.stopPropagation();
+    const now = parseInt(getComputedStyle(workspace).getPropertyValue('--stage-h'), 10) || 340;
+    saveView({ stageHeight: Math.max(MIN_STAGE, now + (event.key === 'ArrowUp' ? -20 : 20)) });
+    applyStageSize();
+});
 
 /* ================================================================ waveform tools: zoom, lane height, scissor, undo */
 
@@ -1537,96 +1924,21 @@ function zoomToLine() {
     const line = selectedLine();
     if (!state.lanes) return;
     if (!line) { toast('Select a line in the script first.'); return; }
-    state.lanes.setFollow(false);
-    state.lanes.showRange(Math.min(line.start_ms, line.audio_start_ms), Math.max(line.end_ms, line.audio_end_ms));
+    const shift = line.shift_ms || 0;
+    state.lanes.showRange(Math.min(line.start_ms + shift, line.audio_start_ms), Math.max(line.end_ms + shift, line.audio_end_ms));
 }
 $('zoom-line').addEventListener('click', zoomToLine);
-$('lane-height').addEventListener('change', () => {
+$('lane-height').addEventListener('input', () => {
     const height = Number($('lane-height').value);
     saveView({ laneHeight: height });
     if (state.lanes) state.lanes.setLaneHeight(height);
 });
 
-function setScissor(on) {
-    state.scissor = on;
-    $('scissor-btn').setAttribute('aria-pressed', String(on));
-    if (state.lanes) state.lanes.setScissor(on);
-}
-$('scissor-btn').addEventListener('click', () => {
-    setScissor(!state.scissor);
-    if (state.scissor) toast('Scissor on: click a line\'s audio to split it. Right-click a piece to delete it.');
-});
-
-/** Deleted pieces per track (seconds), in the player's track order. */
-function deletedRanges() {
-    return state.session.audio.tracks.map(t => state.cuts.deleted.filter(d => d.track === t.index)
-        .map(d => [d.start_ms / 1000, d.end_ms / 1000]));
-}
-
-function setCuts(next, { record = true, label = '' } = {}) {
-    if (record) {
-        state.history.undo.push(state.cuts);
-        if (state.history.undo.length > 200) state.history.undo.shift();
-        state.history.redo = [];
-    }
-    state.cuts = next;
-    state.lanes.setCuts(next);
-    state.player.setDeleted(deletedRanges());
-    updateUndoButtons();
-    saveCutsSoon();
-    refreshOverlaps();
-    if (label === 'Delete piece') toast('Piece deleted. Ctrl+Z to undo.');
-}
-
-function undoCuts() {
-    const previous = state.history.undo.pop();
-    if (!previous) return;
-    state.history.redo.push(state.cuts);
-    setCuts(previous, { record: false });
-}
-
-function redoCuts() {
-    const next = state.history.redo.pop();
-    if (!next) return;
-    state.history.undo.push(state.cuts);
-    setCuts(next, { record: false });
-}
-
-function updateUndoButtons() {
-    $('undo-btn').disabled = !state.history.undo.length;
-    $('redo-btn').disabled = !state.history.redo.length;
-}
-$('undo-btn').addEventListener('click', undoCuts);
-$('redo-btn').addEventListener('click', redoCuts);
-
-// Cuts are saved with the session shortly after each change, and always before a download.
-let cutsTimer = 0;
-let cutsSaving = null;
-function saveCutsSoon() {
-    clearTimeout(cutsTimer);
-    cutsTimer = setTimeout(saveCuts, 400);
-}
-function saveCuts() {
-    clearTimeout(cutsTimer);
-    cutsTimer = 0;
-    const session = state.session;
-    if (!session) return Promise.resolve();
-    cutsSaving = postJson(`session/${session.session_id}/cuts`, state.cuts)
-        .then(body => { if (state.session === session) session.cuts = body.cuts; })
-        .catch(error => toast(`Cuts not saved: ${error.message}`))
-        .finally(() => { cutsSaving = null; });
-    return cutsSaving;
-}
-async function flushCuts() {
-    if (cutsTimer) await saveCuts();
-    else if (cutsSaving) await cutsSaving;
-}
-
 $('download-audio').addEventListener('click', async event => {
     event.preventDefault();
     if (!state.session) return;
     if (state.player) state.player.pause();
-    await flushCuts();
+    await flushEdit();
     toast('Preparing the audio file. Your browser will save it in a moment.');
     window.location.href = $('download-audio').href;
 });
@@ -1746,29 +2058,33 @@ function refreshOverlaps() {
     const lanes = state.lanes;
     if (!session || !lanes) return;
     let found = { regions: [], byRow: new Map() };
+    const lines = state.derived.lines.filter(l => !l.deleted);
     if (state.stemPeaks) {
-        const ranges = deletedRanges();
+        // Each track's waveform as the edit plays it: moved, re-timed and deleted pieces included.
+        const perSecond = lanes.peaks.per_second;
+        const bins = Math.ceil(Math.max(lanes.duration, Edit.timelineEnd(state.edit) / state.edit.rate) * perSecond) + 1;
         found = findOverlaps({
-            tracks: session.audio.tracks.map((t, i) => ({
-                index: t.index, perSecond: lanes.peaks.per_second,
-                peaks: lanes.peaks.tracks[String(t.index)] || [],
-                deleted: ranges[i].map(([a, b]) => [a * 1000, b * 1000]) })),
+            tracks: session.audio.tracks.map(t => {
+                const sources = { track: { peaks: lanes.peaks.tracks[String(t.index)] || [], perSecond } };
+                for (const [id, peaks] of lanes.renderPeaks) sources[id] = { peaks, perSecond: 100 };
+                return { index: t.index, perSecond, peaks: Edit.editedPeaks(state.edit, t.index, sources, bins, perSecond), deleted: [] };
+            }),
             stem: { peaks: state.stemPeaks.peaks, perSecond: state.stemPeaks.per_second },
-            lines: session.audio.lines,
+            lines,
             stemThreshold: dbToPeak(state.view.stemDb),
         });
     }
     lanes.setOverlaps(found.regions);
-    // Badges in the script panel: redraw it only when they changed (it keeps the selection).
-    const key = [...found.byRow].join(';');
+    // Badges in the script panel: redraw it only when they or the lines changed (it keeps the selection).
+    const key = `${[...found.byRow].join(';')}#${state.derived.key}`;
     if (key !== state.overlaps.key && state.panel) {
-        state.panel.setLines(session.audio.lines.map(l => ({ ...l, overlap_ms: found.byRow.get(l.row) || 0 })));
+        state.panel.setLines(state.derived.lines.map(l => ({ ...l, overlap_ms: found.byRow.get(l.row) || 0 })));
     }
     state.overlaps = { ...found, key };
     $('overlap-tools').hidden = !state.stemPeaks;
-    const lines = found.byRow.size;
-    const count = lines || found.regions.length;
-    $('overlap-count').textContent = lines ? `${lines} ${lines === 1 ? 'line overlaps' : 'lines overlap'}`
+    const overlapping = found.byRow.size;
+    const count = overlapping || found.regions.length;
+    $('overlap-count').textContent = overlapping ? `${overlapping} ${overlapping === 1 ? 'line overlaps' : 'lines overlap'}`
         : count ? `${count} ${count === 1 ? 'overlap' : 'overlaps'}` : 'No overlaps';
     $('overlap-count').classList.toggle('has-overlaps', count > 0);
     $('overlap-prev').disabled = $('overlap-next').disabled = !count;
@@ -1784,11 +2100,10 @@ function stepOverlap(direction) {
         ? regions.find(r => r.start_ms - 300 > now + 50)
         : [...regions].reverse().find(r => r.start_ms - 300 < now - 50);
     const region = target || (direction > 0 ? regions[0] : regions[regions.length - 1]);
-    const line = state.session.audio.lines.find(l => l.char_index === region.track
+    const line = state.derived.lines.find(l => !l.deleted && l.char_index === region.track
         && l.audio_start_ms <= region.end_ms && l.audio_end_ms >= region.start_ms);
     if (line && state.panel) state.panel.select(line.row, true);
     state.player.seek(Math.max(0, region.start_ms / 1000 - 0.3));
-    state.lanes.setFollow(false);
     state.lanes.showRange(Math.max(0, region.start_ms - 1500), region.end_ms + 1500);
 }
 $('overlap-next').addEventListener('click', () => stepOverlap(1));
@@ -1806,21 +2121,32 @@ function openExport() {
     const session = state.session;
     if (!session || !session.audio) return;
     const audio = session.audio;
-    const edited = audio.lines.filter(l => l.edited).length;
-    const sped = audio.lines.filter(l => l.speed_set).length;
-    const changed = audio.lines.filter(l => l.edited || l.speed_set).length;
+    const lines = state.derived.lines;
+    const edited = lines.filter(l => l.edited).length;
+    const sped = lines.filter(l => !l.deleted && l.piece_speed && l.piece_speed !== 1).length;
+    const moved = lines.filter(l => l.moved).length;
+    const deleted = lines.filter(l => l.deleted).length;
+    const cut = lines.filter(l => l.cut).length;
+    const changed = lines.filter(l => l.edited || l.speed_set || l.moved || l.deleted || l.cut).length;
     const stem = session.script.name.replace(/\.xlsx$/i, '');
+    const gain = state.edit.gain_db;
+    const details = [sped && `${sped} re-timed`, moved && `${moved} moved`, cut && `${cut} cut`, deleted && `${deleted} deleted`]
+        .filter(Boolean).join(', ');
     const item = (title, detail) => el('li', {}, el('b', {}, title), el('span', {}, detail));
     $('export-title').textContent = `Export episode ${session.summary.episode}`;
     $('export-list').replaceChildren(
         item(`${plural(audio.tracks.length, 'character track')} (.wav)`,
-             `${audio.sample_rate / 1000} kHz mono, as you heard them in the review`),
-        item('Timeline and processing report (.csv)', 'Same columns as AD version 2, with the reviewed timings'),
-        item(`${stem}_qc.xlsx`, edited
-            ? `${plural(edited, 'edited line')} written into TARGET DIALOGUE, highlighted, with the script wording in a note`
-            : 'No lines edited: the script as uploaded'),
+             `${audio.sample_rate / 1000} kHz mono, as you hear them in the review`
+             + (gain ? `, ${gain > 0 ? 'raised' : 'lowered'} ${Math.abs(gain).toFixed(1)} dB to match the video` : '')),
+        item('Timeline and processing report (.csv)', 'Same columns as AD version 2, with every line where it now plays'
+             + (deleted ? '; deleted lines are left out of the timeline' : '')),
+        item(`${stem}_qc.xlsx`, edited || moved
+            ? [edited && `${plural(edited, 'edited line')} written into TARGET DIALOGUE`,
+               moved && `new TCR IN and TCR OUT for ${plural(moved, 'moved line')}`].filter(Boolean).join('; ')
+              + ', highlighted, each with a note'
+            : 'No lines edited or moved: the script as uploaded'),
         item('qc_changes.csv', changed
-            ? `${plural(changed, 'line')} changed in review${sped ? `, ${sped} with a new line speed` : ''}`
+            ? `${plural(changed, 'line')} changed in review${details ? ` (${details})` : ''}`
             : 'No changes made in review'));
     $('export-download').href = `session/${session.session_id}/export`;
     if (state.player) state.player.pause();
@@ -1830,7 +2156,7 @@ $('export-btn').addEventListener('click', openExport);
 $('export-close').addEventListener('click', () => $('export-dialog').close());
 $('export-download').addEventListener('click', async event => {
     event.preventDefault();
-    await flushCuts();
+    await flushEdit();
     window.location.href = $('export-download').href;
     setStep('export');
     toast('Preparing the ZIP. Your browser will save it in a moment.');
@@ -1866,7 +2192,7 @@ document.addEventListener('keydown', event => {
     if (target.matches('input[type="text"], textarea, select, [contenteditable="true"]')) return;
     if ((event.metaKey || event.ctrlKey) && !event.altKey && (event.key === 'z' || event.key === 'Z' || event.key === 'y')) {
         event.preventDefault();
-        if (event.key === 'y' || event.shiftKey) redoCuts(); else undoCuts();
+        if (event.key === 'y' || event.shiftKey) redoEdit(); else undoEdit();
         return;
     }
     if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -1892,11 +2218,10 @@ document.addEventListener('keydown', event => {
     } else if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && !onSlider && state.panel && state.panel.lines.length) {
         event.preventDefault();
         showTab('script');
-        const line = state.panel.step(event.key === 'ArrowUp' ? -1 : 1);
+        const line = playedLine(state.panel.step(event.key === 'ArrowUp' ? -1 : 1));
         player.seek(Math.max(0, line.audio_start_ms / 1000 - 0.2));
     } else if ((event.key === 'p' || event.key === 'P') && state.panel && state.panel.selected != null) {
-        const line = state.panel.lines.find(l => l.row === state.panel.selected);
-        player.playRange(Math.max(0, line.audio_start_ms / 1000 - PREROLL), line.audio_end_ms / 1000 + POSTROLL);
+        playLine(state.panel.lines.find(l => l.row === state.panel.selected));
     } else if (event.key === 'Enter' && state.panel && (target === document.body || target.closest('.line'))) {
         event.preventDefault();
         showTab('script');
@@ -1912,9 +2237,9 @@ document.addEventListener('keydown', event => {
     } else if (event.key === 'o' || event.key === 'O') {
         stepOverlap(event.shiftKey ? -1 : 1);
     } else if (event.key === 'c' || event.key === 'C') {
-        setScissor(!state.scissor);
-    } else if (event.key === 'Escape' && state.scissor) {
-        setScissor(false);
+        setTool(state.tool === 'scissor' ? 'none' : 'scissor');
+    } else if (event.key === 'Escape' && state.tool !== 'none') {
+        setTool('none');
     } else if (event.key === 'v' || event.key === 'V') {
         toggleVideoSound();
     } else if (event.key === 's' || event.key === 'S') {
@@ -1925,14 +2250,19 @@ document.addEventListener('keydown', event => {
 
 function closeReview() {
     clearTimeout(stemPoll);
-    clearTimeout(cutsTimer);
-    cutsTimer = 0;
-    setScissor(false);
+    clearTimeout(editTimer);
+    editTimer = 0;
+    editDirty = false;
+    setTool('none');
     if (state.player) state.player.destroy();
     if (state.lanes) state.lanes.destroy();
     state.player = null;
     state.lanes = null;
     state.panel = null;
+    state.edit = null;
+    state.renders = {};
+    state.history = { undo: [], redo: [] };
+    state.derived = { lines: [], placements: {}, key: '' };
     $('panel-script').replaceChildren();
     updateSpeedControl();
     subsKey = null;
@@ -1955,7 +2285,6 @@ $('reset-btn').addEventListener('click', () => {
     Object.assign(state.stem, { file: null, drive: null, status: 'empty', error: '' });
     $('stem-add').hidden = false;
     $('export-btn').hidden = false;
-    $('line-speed-box').hidden = false;
     backToUpload();
 });
 
